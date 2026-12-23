@@ -57,7 +57,10 @@ impl PipeFrameHeader {
         if header.reserved != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Channel B reserved bits must be zero, got {}", header.reserved),
+                format!(
+                    "Channel B reserved bits must be zero, got {}",
+                    header.reserved
+                ),
             ));
         }
         if header.payload_bytes > MAX_PIPE_PAYLOAD_BYTES {
@@ -87,8 +90,8 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<(PipeFrameHeader
 }
 
 pub fn write_message<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
-    let body = serde_json::to_vec(value)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let body =
+        serde_json::to_vec(value).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
     writer.write_all(&body)?;
     writer.flush()
@@ -150,7 +153,6 @@ pub fn hello_message(token: &str) -> Value {
     })
 }
 
-#[allow(dead_code)]
 pub fn clock_feedback_notification(
     rendered_output_frames: u64,
     host_monotonic_ns: u64,
@@ -167,7 +169,6 @@ pub fn clock_feedback_notification(
     })
 }
 
-#[allow(dead_code)]
 pub fn now_monotonic_ns() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -190,6 +191,18 @@ mod tests {
         write_message(&mut buf, &message).unwrap();
         assert_eq!(read_message(&mut buf.as_slice()).unwrap(), Some(message));
         assert_eq!(read_message(&mut (&[][..])).unwrap(), None);
+    }
+
+    #[test]
+    fn clock_feedback_has_expected_json_rpc_shape() {
+        assert_eq!(
+            clock_feedback_notification(12, 34, 5.0),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "output.clock_feedback",
+                "params": {"rendered_output_frames": 12, "host_monotonic_ns": 34, "protocol_latency_ms": 5.0}
+            })
+        );
     }
 
     #[test]

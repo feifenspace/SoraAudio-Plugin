@@ -57,10 +57,7 @@ pub fn resolve_url(base: &str, relative: &str) -> String {
     if relative.starts_with('/') {
         return format!("{origin}{relative}");
     }
-    let dir = base
-        .rfind('/')
-        .map(|idx| &base[..=idx])
-        .unwrap_or(base);
+    let dir = base.rfind('/').map(|idx| &base[..=idx]).unwrap_or(base);
     format!("{dir}{relative}")
 }
 
@@ -83,10 +80,10 @@ pub fn parse_description(xml: &str, location: &str) -> Device {
         let body = segment.split("</service>").next().unwrap_or("");
         let service_type = extract_tag(body, "serviceType");
         let control_url = extract_tag(body, "controlURL");
-        if service_type.contains("AVTransport:1") {
+        if service_type.contains(":service:AVTransport:") {
             device.avtransport = resolve_url(base, &control_url);
         }
-        if service_type.contains("ConnectionManager:1") {
+        if service_type.contains(":service:ConnectionManager:") {
             device.connection_manager = resolve_url(base, &control_url);
         }
     }
@@ -155,6 +152,30 @@ mod tests {
         assert_eq!(
             device.connection_manager,
             "http://192.168.1.20:8080/upnp/ctl/cm"
+        );
+    }
+
+    #[test]
+    fn parses_avtransport_v3_hqplayer_description() {
+        let xml = concat!(
+            "<root><device><friendlyName>hermes:SignalystHQPlayer6</friendlyName>",
+            "<manufacturer>Signalyst</manufacturer><modelName>HQPlayerEmbedded</modelName>",
+            "<UDN>uuid:8d1697aa-dd68-9262-d379-d9dd662f4357</UDN><serviceList>",
+            "<service><serviceType>urn:schemas-upnp-org:service:AVTransport:3</serviceType>",
+            "<controlURL>/control/av-transport</controlURL></service>",
+            "<service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:3</serviceType>",
+            "<controlURL>/control/connection-manager</controlURL></service>",
+            "</serviceList></device></root>"
+        );
+        let device = parse_description(xml, "http://192.168.31.31:8019/root.xml");
+        assert_eq!(device.friendly_name, "hermes:SignalystHQPlayer6");
+        assert_eq!(
+            device.avtransport,
+            "http://192.168.31.31:8019/control/av-transport"
+        );
+        assert_eq!(
+            device.connection_manager,
+            "http://192.168.31.31:8019/control/connection-manager"
         );
     }
 

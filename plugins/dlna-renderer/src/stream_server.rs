@@ -279,7 +279,10 @@ mod tests {
         );
         assert_eq!(&header[0..4], b"RIFF");
         assert_eq!(&header[8..12], b"WAVE");
-        assert_eq!(u32::from_le_bytes(header[24..28].try_into().unwrap()), 48_000);
+        assert_eq!(
+            u32::from_le_bytes(header[24..28].try_into().unwrap()),
+            48_000
+        );
         assert_eq!(u16::from_le_bytes(header[22..24].try_into().unwrap()), 2);
         assert_eq!(u16::from_le_bytes(header[34..36].try_into().unwrap()), 16);
     }

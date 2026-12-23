@@ -4,40 +4,22 @@ mod ssdp;
 mod stream_server;
 
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-trait ReadWrite: Read + Write + Send {}
-impl<T: Read + Write + Send> ReadWrite for T {}
-
-struct Stdio;
-
-impl Read for Stdio {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        io::stdin().read(buf)
-    }
-}
-
-impl Write for Stdio {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        io::stdout().write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        io::stdout().flush()
-    }
-}
-
-fn connect_control_channel() -> io::Result<Box<dyn ReadWrite>> {
+fn connect_control_channel() -> io::Result<(Box<dyn Read>, Box<dyn Write + Send>)> {
     let endpoint = std::env::var("SORA_IPC_ENDPOINT").unwrap_or_else(|_| "stdio".into());
     #[cfg(unix)]
     if let Some(path) = endpoint.strip_prefix("unix://") {
         let stream = std::os::unix::net::UnixStream::connect(path)?;
-        return Ok(Box::new(stream));
+        let writer = stream.try_clone()?;
+        return Ok((Box::new(stream), Box::new(writer)));
     }
     if endpoint == "stdio" {
-        return Ok(Box::new(Stdio));
+        return Ok((Box::new(io::stdin()), Box::new(io::stdout())));
     }
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -74,6 +56,60 @@ fn enumerate_devices_payload(devices: &[ssdp::Device]) -> Value {
     json!({ "devices": mapped })
 }
 
+fn write_loop(mut writer: Box<dyn Write + Send>, receiver: mpsc::Receiver<Value>) {
+    while let Ok(message) = receiver.recv() {
+        if ipc::write_message(&mut writer, &message).is_err() {
+            break;
+        }
+    }
+}
+
+fn start_reporter(
+    sender: mpsc::Sender<Value>,
+    url: String,
+    sample_rate_hz: u32,
+    slot: &mut Option<Arc<AtomicBool>>,
+) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        while !flag.load(Ordering::Relaxed) {
+            if let Ok(Some(position_ms)) = soap::get_position_info_ms(&url) {
+                let frames = position_ms.saturating_mul(u64::from(sample_rate_hz)) / 1000;
+                if sender
+                    .send(ipc::clock_feedback_notification(
+                        frames,
+                        ipc::now_monotonic_ns(),
+                        0.0,
+                    ))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    });
+    *slot = Some(stop);
+}
+
+fn transport_result<F>(devices: &HashMap<String, ssdp::Device>, params: &Value, action: F) -> Value
+where
+    F: FnOnce(&str) -> io::Result<String>,
+{
+    let result = params
+        .get("device_id")
+        .and_then(Value::as_str)
+        .and_then(|id| devices.get(id))
+        .filter(|device| !device.avtransport.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no active AVTransport device"))
+        .and_then(|device| action(&device.avtransport));
+    match result {
+        Ok(_) => json!({"accepted": true}),
+        Err(error) => json!({"accepted": false, "error": error.to_string()}),
+    }
+}
+
 fn main() {
     if std::env::args().any(|arg| arg == "--version") {
         println!("{}", env!("CARGO_PKG_VERSION"));
@@ -89,12 +125,19 @@ fn main() {
 }
 
 fn run() -> io::Result<()> {
-    let mut channel = connect_control_channel()?;
+    let (mut channel, writer) = connect_control_channel()?;
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || write_loop(writer, receiver));
     let token = std::env::var("SORA_SESSION_TOKEN").unwrap_or_default();
-    ipc::write_message(&mut channel, &ipc::hello_message(&token))?;
+    sender
+        .send(ipc::hello_message(&token))
+        .map_err(|_| io::Error::other("IPC writer stopped"))?;
 
     let mut active_stream: Option<stream_server::StreamServer> = None;
+    let mut active_device_id: Option<String> = None;
     let mut active_pipe_stop: Option<Arc<AtomicBool>> = None;
+    let mut active_reporter_stop: Option<Arc<AtomicBool>> = None;
+    let mut devices: HashMap<String, ssdp::Device> = HashMap::new();
 
     loop {
         let Some(message) = ipc::read_message(&mut channel)? else {
@@ -105,10 +148,9 @@ fn run() -> io::Result<()> {
 
         if method == "host.ping" {
             if let Some(id) = id {
-                ipc::write_message(
-                    &mut channel,
-                    &json_rpc_result(id, json!({ "method": "plugin.pong" })),
-                )?;
+                sender
+                    .send(json_rpc_result(id, json!({ "method": "plugin.pong" })))
+                    .map_err(|_| io::Error::other("IPC writer stopped"))?;
             }
             continue;
         }
@@ -121,18 +163,53 @@ fn run() -> io::Result<()> {
 
         let result = match method {
             "output.enumerate_devices" => {
-                let devices = ssdp::discover(Duration::from_secs(2));
-                enumerate_devices_payload(&devices)
+                let found = ssdp::discover(Duration::from_secs(2));
+                devices = found
+                    .iter()
+                    .cloned()
+                    .map(|device| (device.udn.clone(), device))
+                    .collect();
+                enumerate_devices_payload(&found)
             }
             "output.prepare_stream" => {
                 if let Some(stop) = active_pipe_stop.take() {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                if let Some(stop) = active_reporter_stop.take() {
                     stop.store(true, Ordering::SeqCst);
                 }
                 if let Some(previous) = active_stream.take() {
                     previous.stop();
                 }
 
-                let server = stream_server::StreamServer::start(stream_server::AudioSpec::default())?;
+                let spec = stream_server::AudioSpec {
+                    sample_rate_hz: params
+                        .get("sample_rate_hz")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(44_100) as u32,
+                    channels: params.get("channels").and_then(Value::as_u64).unwrap_or(2) as u16,
+                    bits_per_sample: params
+                        .get("bits_per_sample")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(16) as u16,
+                };
+                let title = params
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let artist = params
+                    .get("artist")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let device = params
+                    .get("device_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| devices.get(id))
+                    .filter(|device| !device.avtransport.is_empty())
+                    .cloned();
+                let server = stream_server::StreamServer::start(spec)?;
                 let stop_flag = Arc::new(AtomicBool::new(false));
                 if let Some(pipe_path) = params
                     .get("pipe_endpoint")
@@ -162,9 +239,37 @@ fn run() -> io::Result<()> {
                     }
                 }
                 let url = server.url().to_owned();
-                active_stream = Some(server);
-                active_pipe_stop = Some(stop_flag);
-                json!({ "accepted": true, "stream_url": url })
+                if let Some(device) = device.as_ref() {
+                    if let Err(error) =
+                        soap::set_av_transport_uri(&device.avtransport, &url, &title, &artist)
+                            .and_then(|_| soap::play(&device.avtransport))
+                    {
+                        server.stop();
+                        json!({"accepted": false, "error": error.to_string()})
+                    } else {
+                        start_reporter(
+                            sender.clone(),
+                            device.avtransport.clone(),
+                            spec.sample_rate_hz,
+                            &mut active_reporter_stop,
+                        );
+                        active_stream = Some(server);
+                        active_pipe_stop = Some(stop_flag);
+                        active_device_id = params
+                            .get("device_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        json!({ "accepted": true, "stream_url": url })
+                    }
+                } else {
+                    active_stream = Some(server);
+                    active_pipe_stop = Some(stop_flag);
+                    active_device_id = params
+                        .get("device_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    json!({ "accepted": true, "stream_url": url })
+                }
             }
             "output.set_volume" => {
                 // SoraAudio FixedFullScale invariant: never apply software attenuation.
@@ -178,19 +283,44 @@ fn run() -> io::Result<()> {
                 }
                 json!({ "flushed": true })
             }
+            "output.pause" => transport_result(&devices, params, soap::pause),
+            "output.resume" | "output.play" => transport_result(&devices, params, soap::play),
+            "output.seek" => {
+                let target = params
+                    .get("position_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                transport_result(&devices, params, |url| soap::seek(url, target))
+            }
             "output.stop" => {
+                let device_id = params
+                    .get("device_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| active_device_id.take());
+                if let Some(device_id) = device_id {
+                    if let Some(device) = devices.get(&device_id) {
+                        let _ = soap::stop(&device.avtransport);
+                    }
+                }
+                if let Some(stop) = active_reporter_stop.take() {
+                    stop.store(true, Ordering::SeqCst);
+                }
                 if let Some(stop) = active_pipe_stop.take() {
                     stop.store(true, Ordering::SeqCst);
                 }
                 if let Some(server) = active_stream.take() {
                     server.stop();
                 }
+                active_device_id = None;
                 json!({ "stopped": true })
             }
             _ => json!({ "accepted": true }),
         };
 
-        ipc::write_message(&mut channel, &json_rpc_result(id, result))?;
+        sender
+            .send(json_rpc_result(id, result))
+            .map_err(|_| io::Error::other("IPC writer stopped"))?;
     }
 
     if let Some(stop) = active_pipe_stop.take() {

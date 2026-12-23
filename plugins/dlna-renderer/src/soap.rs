@@ -8,9 +8,9 @@ use std::time::Duration;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub fn split_http_url(url: &str) -> io::Result<(&str, &str)> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "only http:// URLs supported"))?;
+    let rest = url.strip_prefix("http://").ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "only http:// URLs supported")
+    })?;
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
     Ok((host, path))
 }
@@ -50,7 +50,12 @@ pub fn soap_envelope(service: &str, action: &str, inner_xml: &str) -> String {
     )
 }
 
-pub fn soap_post(control_url: &str, service: &str, action: &str, inner_xml: &str) -> io::Result<String> {
+pub fn soap_post(
+    control_url: &str,
+    service: &str,
+    action: &str,
+    inner_xml: &str,
+) -> io::Result<String> {
     let (host, path) = split_http_url(control_url)?;
     let body = soap_envelope(service, action, inner_xml);
     let mut stream = connect_host(host)?;
@@ -94,16 +99,16 @@ pub fn parse_hms_to_ms(value: &str) -> Option<u64> {
     Some(((hours * 3600 + minutes * 60) as f64 * 1000.0 + seconds * 1000.0).round() as u64)
 }
 
-pub fn parse_protocol_sinks(xml: &str) -> Vec<String> {
-    extract_tag(xml, "Sink")
-        .split(',')
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(str::to_owned)
-        .collect()
+pub fn format_ms_to_hms(ms: u64) -> String {
+    let total_seconds = ms / 1000;
+    format!(
+        "{:02}:{:02}:{:02}",
+        total_seconds / 3600,
+        (total_seconds / 60) % 60,
+        total_seconds % 60
+    )
 }
 
-#[allow(dead_code)]
 pub fn set_av_transport_uri(
     control_url: &str,
     stream_url: &str,
@@ -121,6 +126,40 @@ pub fn set_av_transport_uri(
         "SetAVTransportURI",
         &inner,
     )
+}
+
+pub fn play(control_url: &str) -> io::Result<String> {
+    transport_action(control_url, "Play", "<Speed>1</Speed>")
+}
+pub fn pause(control_url: &str) -> io::Result<String> {
+    transport_action(control_url, "Pause", "")
+}
+pub fn stop(control_url: &str) -> io::Result<String> {
+    transport_action(control_url, "Stop", "")
+}
+pub fn seek(control_url: &str, target_ms: u64) -> io::Result<String> {
+    transport_action(
+        control_url,
+        "Seek",
+        &format!(
+            "<Unit>REL_TIME</Unit><Target>{}</Target>",
+            format_ms_to_hms(target_ms)
+        ),
+    )
+}
+
+pub fn get_position_info_ms(control_url: &str) -> io::Result<Option<u64>> {
+    let response = transport_action(control_url, "GetPositionInfo", "")?;
+    Ok(parse_hms_to_ms(&extract_tag(&response, "RelTime")))
+}
+
+pub fn parse_protocol_sinks(xml: &str) -> Vec<String> {
+    extract_tag(xml, "Sink")
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 pub fn transport_action(control_url: &str, action: &str, extra_xml: &str) -> io::Result<String> {
@@ -147,14 +186,24 @@ mod tests {
     }
 
     #[test]
+    fn formats_milliseconds_as_hms() {
+        for milliseconds in [0, 1_234, 62_000, 3_600_500, 86_400_000] {
+            assert_eq!(
+                parse_hms_to_ms(&format_ms_to_hms(milliseconds)),
+                Some(milliseconds / 1000 * 1000)
+            );
+        }
+        assert_eq!(format_ms_to_hms(3_661_000), "01:01:01");
+    }
+
+    #[test]
     fn builds_escaped_didl_lite_and_parses_sinks() {
         let meta = didl_lite("A & B", "C < D", "http://127.0.0.1:9000/audio.wav?x=1&y=2");
         assert!(meta.contains("A &amp; B"));
         assert!(meta.contains("C &lt; D"));
         assert!(meta.contains("x=1&amp;y=2"));
-        let sinks = parse_protocol_sinks(
-            "<Sink>http-get:*:audio/wav:*, http-get:*:audio/flac:*</Sink>",
-        );
+        let sinks =
+            parse_protocol_sinks("<Sink>http-get:*:audio/wav:*, http-get:*:audio/flac:*</Sink>");
         assert_eq!(sinks.len(), 2);
     }
 
@@ -173,7 +222,8 @@ mod tests {
                 }
                 request.push_str(&String::from_utf8_lossy(&buf[..len]));
             }
-            let response = "<GetPositionInfoResponse><RelTime>00:00:12</RelTime></GetPositionInfoResponse>";
+            let response =
+                "<GetPositionInfoResponse><RelTime>00:00:12</RelTime></GetPositionInfoResponse>";
             let _ = write!(
                 socket,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
@@ -192,7 +242,92 @@ mod tests {
         )
         .unwrap();
         let received = server.join().unwrap();
-        assert!(received.contains("SOAPACTION: \"urn:schemas-upnp-org:service:AVTransport:1#GetPositionInfo\""));
-        assert_eq!(parse_hms_to_ms(&extract_tag(&body, "RelTime")), Some(12_000));
+        assert!(received.contains(
+            "SOAPACTION: \"urn:schemas-upnp-org:service:AVTransport:1#GetPositionInfo\""
+        ));
+        assert_eq!(
+            parse_hms_to_ms(&extract_tag(&body, "RelTime")),
+            Some(12_000)
+        );
+    }
+
+    #[test]
+    fn mock_avtransport_accepts_full_action_sequence_and_headers() {
+        use std::io::BufRead;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let expected = [
+                "SetAVTransportURI",
+                "Play",
+                "Seek",
+                "Pause",
+                "GetPositionInfo",
+                "Stop",
+            ];
+            let mut actions = Vec::new();
+            for _ in expected {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    headers.push_str(&line);
+                }
+                let action = headers
+                    .lines()
+                    .find(|line| line.to_ascii_lowercase().starts_with("soapaction:"))
+                    .unwrap()
+                    .to_owned();
+                actions.push(action);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let mut request_body = vec![0; content_length];
+                reader.read_exact(&mut request_body).unwrap();
+                let response = "<GetPositionInfoResponse><RelTime>00:00:12</RelTime></GetPositionInfoResponse>";
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                )
+                .unwrap();
+            }
+            actions
+        });
+
+        let url = format!("http://127.0.0.1:{port}/ctl");
+        set_av_transport_uri(&url, "http://127.0.0.1/audio.wav", "Title", "Artist").unwrap();
+        play(&url).unwrap();
+        seek(&url, 12_000).unwrap();
+        pause(&url).unwrap();
+        assert_eq!(get_position_info_ms(&url).unwrap(), Some(12_000));
+        stop(&url).unwrap();
+
+        let actions = server.join().unwrap();
+        let expected = [
+            "SetAVTransportURI",
+            "Play",
+            "Seek",
+            "Pause",
+            "GetPositionInfo",
+            "Stop",
+        ];
+        for (header, action) in actions.iter().zip(expected) {
+            assert_eq!(
+                header,
+                &format!("SOAPACTION: \"urn:schemas-upnp-org:service:AVTransport:1#{action}\"")
+            );
+        }
     }
 }
