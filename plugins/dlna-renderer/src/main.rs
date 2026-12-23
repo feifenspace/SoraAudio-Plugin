@@ -154,7 +154,7 @@ fn run() -> io::Result<()> {
             }
             continue;
         }
-        if method == "$/cancelRequest" || method == "host.ready" {
+        if method.is_empty() || method == "$/cancelRequest" || method == "host.ready" {
             continue;
         }
 
