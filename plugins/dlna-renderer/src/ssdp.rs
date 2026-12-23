@@ -12,6 +12,8 @@ pub struct Device {
     pub udn: String,
     pub avtransport: String,
     pub connection_manager: String,
+    pub avtransport_service_type: String,
+    pub connection_manager_service_type: String,
 }
 
 pub fn xml_escape(input: &str) -> String {
@@ -82,10 +84,19 @@ pub fn parse_description(xml: &str, location: &str) -> Device {
         let control_url = extract_tag(body, "controlURL");
         if service_type.contains(":service:AVTransport:") {
             device.avtransport = resolve_url(base, &control_url);
+            device.avtransport_service_type = service_type.clone();
         }
         if service_type.contains(":service:ConnectionManager:") {
             device.connection_manager = resolve_url(base, &control_url);
+            device.connection_manager_service_type = service_type;
         }
+    }
+    if device.avtransport_service_type.is_empty() {
+        device.avtransport_service_type = "urn:schemas-upnp-org:service:AVTransport:1".to_owned();
+    }
+    if device.connection_manager_service_type.is_empty() {
+        device.connection_manager_service_type =
+            "urn:schemas-upnp-org:service:ConnectionManager:1".to_owned();
     }
     device
 }
@@ -176,6 +187,14 @@ mod tests {
         assert_eq!(
             device.connection_manager,
             "http://192.168.31.31:8019/control/connection-manager"
+        );
+        assert_eq!(
+            device.avtransport_service_type,
+            "urn:schemas-upnp-org:service:AVTransport:3"
+        );
+        assert_eq!(
+            device.connection_manager_service_type,
+            "urn:schemas-upnp-org:service:ConnectionManager:3"
         );
     }
 

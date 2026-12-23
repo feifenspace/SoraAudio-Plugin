@@ -72,7 +72,7 @@ pub fn soap_post(
         .unwrap_or_default())
 }
 
-pub fn didl_lite(title: &str, artist: &str, stream_url: &str) -> String {
+pub fn didl_lite(title: &str, artist: &str, stream_url: &str, mime_type: &str) -> String {
     format!(
         "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" \
 xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
@@ -80,10 +80,11 @@ xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">\
 <item id=\"0\" parentID=\"-1\" restricted=\"1\">\
 <dc:title>{}</dc:title><dc:creator>{}</dc:creator>\
 <upnp:class>object.item.audioItem.musicTrack</upnp:class>\
-<res protocolInfo=\"http-get:*:audio/wav:DLNA.ORG_OP=01;DLNA.ORG_CI=0\">{}</res>\
+<res protocolInfo=\"http-get:*:{}:DLNA.ORG_OP=01;DLNA.ORG_CI=0\">{}</res>\
 </item></DIDL-Lite>",
         xml_escape(title),
         xml_escape(artist),
+        xml_escape(mime_type),
         xml_escape(stream_url)
     )
 }
@@ -114,28 +115,48 @@ pub fn set_av_transport_uri(
     stream_url: &str,
     title: &str,
     artist: &str,
+    mime_type: &str,
 ) -> io::Result<String> {
-    let metadata = xml_escape(&didl_lite(title, artist, stream_url));
+    set_av_transport_uri_with_service(
+        control_url,
+        "urn:schemas-upnp-org:service:AVTransport:1",
+        stream_url,
+        title,
+        artist,
+        mime_type,
+    )
+}
+
+pub fn set_av_transport_uri_with_service(
+    control_url: &str,
+    service_type: &str,
+    stream_url: &str,
+    title: &str,
+    artist: &str,
+    mime_type: &str,
+) -> io::Result<String> {
+    let metadata = xml_escape(&didl_lite(title, artist, stream_url, mime_type));
     let inner = format!(
         "<InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI><CurrentURIMetaData>{metadata}</CurrentURIMetaData>",
         xml_escape(stream_url)
     );
-    soap_post(
-        control_url,
-        "urn:schemas-upnp-org:service:AVTransport:1",
-        "SetAVTransportURI",
-        &inner,
-    )
+    soap_post(control_url, service_type, "SetAVTransportURI", &inner)
 }
 
 pub fn play(control_url: &str) -> io::Result<String> {
     transport_action(control_url, "Play", "<Speed>1</Speed>")
+}
+pub fn play_with_service(control_url: &str, service_type: &str) -> io::Result<String> {
+    transport_action_with_service(control_url, service_type, "Play", "<Speed>1</Speed>")
 }
 pub fn pause(control_url: &str) -> io::Result<String> {
     transport_action(control_url, "Pause", "")
 }
 pub fn stop(control_url: &str) -> io::Result<String> {
     transport_action(control_url, "Stop", "")
+}
+pub fn stop_with_service(control_url: &str, service_type: &str) -> io::Result<String> {
+    transport_action_with_service(control_url, service_type, "Stop", "")
 }
 pub fn seek(control_url: &str, target_ms: u64) -> io::Result<String> {
     transport_action(
@@ -153,6 +174,36 @@ pub fn get_position_info_ms(control_url: &str) -> io::Result<Option<u64>> {
     Ok(parse_hms_to_ms(&extract_tag(&response, "RelTime")))
 }
 
+pub fn get_position_info_ms_with_service(
+    control_url: &str,
+    service_type: &str,
+) -> io::Result<Option<u64>> {
+    let response = transport_action_with_service(control_url, service_type, "GetPositionInfo", "")?;
+    Ok(parse_hms_to_ms(&extract_tag(&response, "RelTime")))
+}
+
+pub fn get_protocol_info(control_url: &str, service_type: &str) -> io::Result<Vec<String>> {
+    let response = soap_post(control_url, service_type, "GetProtocolInfo", "")?;
+    Ok(parse_protocol_sinks(&response))
+}
+
+pub fn extract_sink_mime_types(sinks: &[String]) -> Vec<String> {
+    let mut mime_types = Vec::new();
+    for sink in sinks {
+        let fields = sink.split(':').collect::<Vec<_>>();
+        if fields.len() < 4 || !fields[0].eq_ignore_ascii_case("http-get") {
+            continue;
+        }
+        let mime_type = fields[2].trim();
+        if mime_type.to_ascii_lowercase().starts_with("audio/")
+            && !mime_types.iter().any(|existing| existing == mime_type)
+        {
+            mime_types.push(mime_type.to_owned());
+        }
+    }
+    mime_types
+}
+
 pub fn parse_protocol_sinks(xml: &str) -> Vec<String> {
     extract_tag(xml, "Sink")
         .split(',')
@@ -163,18 +214,28 @@ pub fn parse_protocol_sinks(xml: &str) -> Vec<String> {
 }
 
 pub fn transport_action(control_url: &str, action: &str, extra_xml: &str) -> io::Result<String> {
-    let inner = format!("<InstanceID>0</InstanceID>{extra_xml}");
-    soap_post(
+    transport_action_with_service(
         control_url,
         "urn:schemas-upnp-org:service:AVTransport:1",
         action,
-        &inner,
+        extra_xml,
     )
+}
+
+pub fn transport_action_with_service(
+    control_url: &str,
+    service_type: &str,
+    action: &str,
+    extra_xml: &str,
+) -> io::Result<String> {
+    let inner = format!("<InstanceID>0</InstanceID>{extra_xml}");
+    soap_post(control_url, service_type, action, &inner)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
     use std::net::TcpListener;
     use std::thread;
 
@@ -198,13 +259,81 @@ mod tests {
 
     #[test]
     fn builds_escaped_didl_lite_and_parses_sinks() {
-        let meta = didl_lite("A & B", "C < D", "http://127.0.0.1:9000/audio.wav?x=1&y=2");
+        let meta = didl_lite(
+            "A & B",
+            "C < D",
+            "http://127.0.0.1:9000/audio.wav?x=1&y=2",
+            "audio/wav",
+        );
         assert!(meta.contains("A &amp; B"));
         assert!(meta.contains("C &lt; D"));
         assert!(meta.contains("x=1&amp;y=2"));
         let sinks =
             parse_protocol_sinks("<Sink>http-get:*:audio/wav:*, http-get:*:audio/flac:*</Sink>");
         assert_eq!(sinks.len(), 2);
+    }
+
+    #[test]
+    fn extracts_unique_audio_mime_types_from_http_get_sinks() {
+        let sinks = vec![
+            "http-get:*:audio/flac:*".to_owned(),
+            "http-get:*:audio/wav:DLNA.ORG_OP=01".to_owned(),
+            "http-get:*:audio/flac:DLNA.ORG_CI=0".to_owned(),
+            "rtsp-rtp-udp:*:audio/dsf:*".to_owned(),
+            "http-get:*:video/mp4:*".to_owned(),
+            "http-get:*:image/jpeg:*".to_owned(),
+        ];
+        assert_eq!(
+            extract_sink_mime_types(&sinks),
+            vec!["audio/flac", "audio/wav"]
+        );
+    }
+
+    #[test]
+    fn didl_lite_uses_requested_audio_mime_type() {
+        let flac = didl_lite("Title", "Artist", "http://host/file", "audio/flac");
+        let dsf = didl_lite("Title", "Artist", "http://host/file", "audio/x-dsf");
+        assert!(
+            flac.contains("protocolInfo=\"http-get:*:audio/flac:DLNA.ORG_OP=01;DLNA.ORG_CI=0\"")
+        );
+        assert!(
+            dsf.contains("protocolInfo=\"http-get:*:audio/x-dsf:DLNA.ORG_OP=01;DLNA.ORG_CI=0\"")
+        );
+    }
+
+    #[test]
+    fn get_protocol_info_uses_connection_manager_service_and_parses_sink() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                headers.push_str(&line);
+            }
+            let response = "<GetProtocolInfoResponse><Source></Source><Sink>http-get:*:audio/flac:*,http-get:*:audio/x-dsf:*</Sink></GetProtocolInfoResponse>";
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            )
+            .unwrap();
+            headers
+        });
+        let service = "urn:schemas-upnp-org:service:ConnectionManager:3";
+        let sinks = get_protocol_info(&format!("http://127.0.0.1:{port}/ctl"), service).unwrap();
+        let headers = server.join().unwrap();
+        assert!(headers.contains(&format!("SOAPACTION: \"{service}#GetProtocolInfo\"")));
+        assert_eq!(
+            extract_sink_mime_types(&sinks),
+            vec!["audio/flac", "audio/x-dsf"]
+        );
     }
 
     #[test]
@@ -307,7 +436,14 @@ mod tests {
         });
 
         let url = format!("http://127.0.0.1:{port}/ctl");
-        set_av_transport_uri(&url, "http://127.0.0.1/audio.wav", "Title", "Artist").unwrap();
+        set_av_transport_uri(
+            &url,
+            "http://127.0.0.1/audio.wav",
+            "Title",
+            "Artist",
+            "audio/wav",
+        )
+        .unwrap();
         play(&url).unwrap();
         seek(&url, 12_000).unwrap();
         pause(&url).unwrap();

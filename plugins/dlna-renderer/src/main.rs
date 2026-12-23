@@ -39,6 +39,21 @@ fn enumerate_devices_payload(devices: &[ssdp::Device]) -> Value {
     let mapped = devices
         .iter()
         .map(|device| {
+            let capabilities = if device.connection_manager.is_empty() {
+                Vec::new()
+            } else {
+                soap::get_protocol_info(
+                    &device.connection_manager,
+                    &device.connection_manager_service_type,
+                )
+                .map(|sinks| soap::extract_sink_mime_types(&sinks))
+                .unwrap_or_default()
+            };
+            let capabilities = if capabilities.is_empty() {
+                vec!["audio/wav".to_owned()]
+            } else {
+                capabilities
+            };
             json!({
                 "device_id": device.udn,
                 "display_name": if device.friendly_name.is_empty() {
@@ -49,7 +64,7 @@ fn enumerate_devices_payload(devices: &[ssdp::Device]) -> Value {
                 "manufacturer": device.manufacturer,
                 "model": device.model,
                 "online": true,
-                "capabilities": ["audio/wav"],
+                "capabilities": capabilities,
             })
         })
         .collect::<Vec<_>>();
@@ -68,13 +83,16 @@ fn start_reporter(
     sender: mpsc::Sender<Value>,
     url: String,
     sample_rate_hz: u32,
+    service_type: String,
     slot: &mut Option<Arc<AtomicBool>>,
 ) {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
     std::thread::spawn(move || {
         while !flag.load(Ordering::Relaxed) {
-            if let Ok(Some(position_ms)) = soap::get_position_info_ms(&url) {
+            if let Ok(Some(position_ms)) =
+                soap::get_position_info_ms_with_service(&url, &service_type)
+            {
                 let frames = position_ms.saturating_mul(u64::from(sample_rate_hz)) / 1000;
                 if sender
                     .send(ipc::clock_feedback_notification(
@@ -178,6 +196,23 @@ fn run() -> io::Result<()> {
                 enumerate_devices_payload(&found)
             }
             "output.prepare_stream" => {
+                if let Some(previous_device_id) = active_device_id.as_deref() {
+                    if let Some(previous_device) = devices.get(previous_device_id) {
+                        let _ = soap::stop_with_service(
+                            &previous_device.avtransport,
+                            &previous_device.avtransport_service_type,
+                        );
+                    }
+                }
+                let requested_device_id = params
+                    .get("device_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let device = requested_device_id
+                    .as_deref()
+                    .and_then(|id| devices.get(id))
+                    .filter(|device| !device.avtransport.is_empty())
+                    .cloned();
                 if let Some(stop) = active_pipe_stop.take() {
                     stop.store(true, Ordering::SeqCst);
                 }
@@ -188,77 +223,137 @@ fn run() -> io::Result<()> {
                     previous.stop();
                 }
 
-                let spec = stream_server::AudioSpec {
-                    sample_rate_hz: params
-                        .get("sample_rate_hz")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(44_100) as u32,
-                    channels: params.get("channels").and_then(Value::as_u64).unwrap_or(2) as u16,
-                    bits_per_sample: params
-                        .get("bits_per_sample")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(16) as u16,
-                };
-                let title = params
-                    .get("title")
+                if let Some(source_url) = params
+                    .get("source_url")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let artist = params
-                    .get("artist")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let device = params
-                    .get("device_id")
-                    .and_then(Value::as_str)
-                    .and_then(|id| devices.get(id))
-                    .filter(|device| !device.avtransport.is_empty())
-                    .cloned();
-                let server = stream_server::StreamServer::start(spec)?;
-                let stop_flag = Arc::new(AtomicBool::new(false));
-                if let Some(pipe_path) = params
-                    .get("pipe_endpoint")
-                    .and_then(Value::as_str)
-                    .and_then(|value| value.strip_prefix("unix://"))
+                    .filter(|url| !url.is_empty())
                 {
-                    #[cfg(unix)]
-                    {
-                        let mut pipe = std::os::unix::net::UnixStream::connect(pipe_path)?;
-                        let session = server.clone();
-                        let flag = Arc::clone(&stop_flag);
-                        std::thread::spawn(move || {
-                            while !flag.load(Ordering::Relaxed) {
-                                match ipc::read_frame(&mut pipe) {
-                                    Ok(Some((header, payload))) => {
-                                        session.set_epoch(header.playback_epoch);
-                                        if header.flags & ipc::PIPE_FLAG_DRAIN != 0 {
-                                            session.finish_epoch(header.playback_epoch);
-                                        } else {
-                                            session.push(header.playback_epoch, &payload);
-                                        }
-                                    }
-                                    Ok(None) | Err(_) => break,
-                                }
-                            }
+                    let title = params.get("title").and_then(Value::as_str).unwrap_or("");
+                    let artist = params.get("artist").and_then(Value::as_str).unwrap_or("");
+                    let mime_type = params
+                        .get("mime_type")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or("audio/flac");
+                    if let Some(device) = device {
+                        let operation = soap::set_av_transport_uri_with_service(
+                            &device.avtransport,
+                            &device.avtransport_service_type,
+                            source_url,
+                            title,
+                            artist,
+                            mime_type,
+                        )
+                        .and_then(|_| {
+                            soap::play_with_service(
+                                &device.avtransport,
+                                &device.avtransport_service_type,
+                            )
                         });
-                    }
-                }
-                let url = server.url().to_owned();
-                if let Some(device) = device.as_ref() {
-                    if let Err(error) =
-                        soap::set_av_transport_uri(&device.avtransport, &url, &title, &artist)
-                            .and_then(|_| soap::play(&device.avtransport))
-                    {
-                        server.stop();
-                        json!({"accepted": false, "error": error.to_string()})
+                        match operation {
+                            Ok(_) => {
+                                start_reporter(
+                                    sender.clone(),
+                                    device.avtransport.clone(),
+                                    44_100,
+                                    device.avtransport_service_type.clone(),
+                                    &mut active_reporter_stop,
+                                );
+                                active_device_id = requested_device_id;
+                                json!({ "accepted": true, "stream_url": source_url, "mode": "direct_url" })
+                            }
+                            Err(error) => json!({ "accepted": false, "error": error.to_string() }),
+                        }
                     } else {
-                        start_reporter(
-                            sender.clone(),
-                            device.avtransport.clone(),
-                            spec.sample_rate_hz,
-                            &mut active_reporter_stop,
-                        );
+                        json!({ "accepted": false, "error": "no active AVTransport device" })
+                    }
+                } else {
+                    let spec = stream_server::AudioSpec {
+                        sample_rate_hz: params
+                            .get("sample_rate_hz")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(44_100) as u32,
+                        channels: params.get("channels").and_then(Value::as_u64).unwrap_or(2)
+                            as u16,
+                        bits_per_sample: params
+                            .get("bits_per_sample")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(16) as u16,
+                    };
+                    let title = params
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let artist = params
+                        .get("artist")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let server = stream_server::StreamServer::start(spec)?;
+                    let stop_flag = Arc::new(AtomicBool::new(false));
+                    if let Some(pipe_path) = params
+                        .get("pipe_endpoint")
+                        .and_then(Value::as_str)
+                        .and_then(|value| value.strip_prefix("unix://"))
+                    {
+                        #[cfg(unix)]
+                        {
+                            let mut pipe = std::os::unix::net::UnixStream::connect(pipe_path)?;
+                            let session = server.clone();
+                            let flag = Arc::clone(&stop_flag);
+                            std::thread::spawn(move || {
+                                while !flag.load(Ordering::Relaxed) {
+                                    match ipc::read_frame(&mut pipe) {
+                                        Ok(Some((header, payload))) => {
+                                            session.set_epoch(header.playback_epoch);
+                                            if header.flags & ipc::PIPE_FLAG_DRAIN != 0 {
+                                                session.finish_epoch(header.playback_epoch);
+                                            } else {
+                                                session.push(header.playback_epoch, &payload);
+                                            }
+                                        }
+                                        Ok(None) | Err(_) => break,
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    let url = server.url().to_owned();
+                    if let Some(device) = device.as_ref() {
+                        if let Err(error) = soap::set_av_transport_uri_with_service(
+                            &device.avtransport,
+                            &device.avtransport_service_type,
+                            &url,
+                            &title,
+                            &artist,
+                            "audio/wav",
+                        )
+                        .and_then(|_| {
+                            soap::play_with_service(
+                                &device.avtransport,
+                                &device.avtransport_service_type,
+                            )
+                        }) {
+                            server.stop();
+                            json!({"accepted": false, "error": error.to_string()})
+                        } else {
+                            start_reporter(
+                                sender.clone(),
+                                device.avtransport.clone(),
+                                spec.sample_rate_hz,
+                                device.avtransport_service_type.clone(),
+                                &mut active_reporter_stop,
+                            );
+                            active_stream = Some(server);
+                            active_pipe_stop = Some(stop_flag);
+                            active_device_id = params
+                                .get("device_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            json!({ "accepted": true, "stream_url": url })
+                        }
+                    } else {
                         active_stream = Some(server);
                         active_pipe_stop = Some(stop_flag);
                         active_device_id = params
@@ -267,14 +362,6 @@ fn run() -> io::Result<()> {
                             .map(str::to_owned);
                         json!({ "accepted": true, "stream_url": url })
                     }
-                } else {
-                    active_stream = Some(server);
-                    active_pipe_stop = Some(stop_flag);
-                    active_device_id = params
-                        .get("device_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    json!({ "accepted": true, "stream_url": url })
                 }
             }
             "output.set_volume" => {
@@ -312,7 +399,10 @@ fn run() -> io::Result<()> {
                     .or_else(|| active_device_id.take());
                 if let Some(device_id) = device_id {
                     if let Some(device) = devices.get(&device_id) {
-                        let _ = soap::stop(&device.avtransport);
+                        let _ = soap::stop_with_service(
+                            &device.avtransport,
+                            &device.avtransport_service_type,
+                        );
                     }
                 }
                 if let Some(stop) = active_reporter_stop.take() {
