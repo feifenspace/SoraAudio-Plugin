@@ -235,14 +235,16 @@ fn run() -> io::Result<()> {
                         .and_then(Value::as_str)
                         .filter(|value| !value.is_empty())
                         .unwrap_or("audio/flac");
+                    let file_size_bytes = params.get("file_size_bytes").and_then(Value::as_u64);
                     if let Some(device) = device {
-                        let operation = soap::set_av_transport_uri_with_service(
+                        let operation = soap::set_av_transport_uri_with_service_and_size(
                             &device.avtransport,
                             &device.avtransport_service_type,
                             source_url,
                             title,
                             artist,
                             mime_type,
+                            file_size_bytes,
                         )
                         .and_then(|_| {
                             soap::play_with_service(

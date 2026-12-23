@@ -72,7 +72,16 @@ pub fn soap_post(
         .unwrap_or_default())
 }
 
-pub fn didl_lite(title: &str, artist: &str, stream_url: &str, mime_type: &str) -> String {
+pub fn didl_lite_with_size(
+    title: &str,
+    artist: &str,
+    stream_url: &str,
+    mime_type: &str,
+    file_size_bytes: Option<u64>,
+) -> String {
+    let size_attr = file_size_bytes
+        .map(|size| format!(" size=\"{size}\""))
+        .unwrap_or_default();
     format!(
         "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" \
 xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
@@ -80,13 +89,17 @@ xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">\
 <item id=\"0\" parentID=\"-1\" restricted=\"1\">\
 <dc:title>{}</dc:title><dc:creator>{}</dc:creator>\
 <upnp:class>object.item.audioItem.musicTrack</upnp:class>\
-<res protocolInfo=\"http-get:*:{}:DLNA.ORG_OP=01;DLNA.ORG_CI=0\">{}</res>\
+<res{size_attr} protocolInfo=\"http-get:*:{}:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\">{}</res>\
 </item></DIDL-Lite>",
         xml_escape(title),
         xml_escape(artist),
         xml_escape(mime_type),
         xml_escape(stream_url)
     )
+}
+
+pub fn didl_lite(title: &str, artist: &str, stream_url: &str, mime_type: &str) -> String {
+    didl_lite_with_size(title, artist, stream_url, mime_type, None)
 }
 
 pub fn parse_hms_to_ms(value: &str) -> Option<u64> {
@@ -135,7 +148,33 @@ pub fn set_av_transport_uri_with_service(
     artist: &str,
     mime_type: &str,
 ) -> io::Result<String> {
-    let metadata = xml_escape(&didl_lite(title, artist, stream_url, mime_type));
+    set_av_transport_uri_with_service_and_size(
+        control_url,
+        service_type,
+        stream_url,
+        title,
+        artist,
+        mime_type,
+        None,
+    )
+}
+
+pub fn set_av_transport_uri_with_service_and_size(
+    control_url: &str,
+    service_type: &str,
+    stream_url: &str,
+    title: &str,
+    artist: &str,
+    mime_type: &str,
+    file_size_bytes: Option<u64>,
+) -> io::Result<String> {
+    let metadata = xml_escape(&didl_lite_with_size(
+        title,
+        artist,
+        stream_url,
+        mime_type,
+        file_size_bytes,
+    ));
     let inner = format!(
         "<InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI><CurrentURIMetaData>{metadata}</CurrentURIMetaData>",
         xml_escape(stream_url)
@@ -293,12 +332,14 @@ mod tests {
     fn didl_lite_uses_requested_audio_mime_type() {
         let flac = didl_lite("Title", "Artist", "http://host/file", "audio/flac");
         let dsf = didl_lite("Title", "Artist", "http://host/file", "audio/x-dsf");
-        assert!(
-            flac.contains("protocolInfo=\"http-get:*:audio/flac:DLNA.ORG_OP=01;DLNA.ORG_CI=0\"")
-        );
-        assert!(
-            dsf.contains("protocolInfo=\"http-get:*:audio/x-dsf:DLNA.ORG_OP=01;DLNA.ORG_CI=0\"")
-        );
+        assert!(flac.contains(
+            "protocolInfo=\"http-get:*:audio/flac:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\""
+        ));
+        assert!(dsf.contains(
+            "protocolInfo=\"http-get:*:audio/x-dsf:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\""
+        ));
+        let sized = didl_lite_with_size("T", "A", "http://host/track_01.wav", "audio/wav", Some(441044));
+        assert!(sized.contains("size=\"441044\""));
     }
 
     #[test]
