@@ -36,10 +36,7 @@ pub fn http_get(url: &str) -> io::Result<String> {
     )?;
     let mut response = String::new();
     stream.read_to_string(&mut response)?;
-    Ok(response
-        .split_once("\r\n\r\n")
-        .map(|(_, body)| body.to_owned())
-        .unwrap_or_default())
+    Ok(response.split_once("\r\n\r\n").map(|(_, body)| body.to_owned()).unwrap_or_default())
 }
 
 pub fn soap_envelope(service: &str, action: &str, inner_xml: &str) -> String {
@@ -66,10 +63,13 @@ pub fn soap_post(
     )?;
     let mut response = String::new();
     stream.read_to_string(&mut response)?;
-    Ok(response
-        .split_once("\r\n\r\n")
-        .map(|(_, body)| body.to_owned())
-        .unwrap_or_default())
+    let (headers, response_body) = response.split_once("\r\n\r\n").unwrap_or(("", ""));
+    let status = headers.lines().next().unwrap_or("");
+    if !status.contains(" 200 ") && !status.contains(" 201 ") {
+        let code = extract_tag(response_body, "errorCode");
+        return Err(io::Error::other(if code.is_empty() { format!("UPnP HTTP failure {status}: {response_body}") } else { format!("UPnP error {code}: {}", extract_tag(response_body, "errorDescription")) }));
+    }
+    Ok(response_body.to_owned())
 }
 
 pub fn didl_lite_with_size(
@@ -230,6 +230,31 @@ pub fn set_av_transport_uri_full(
     soap_post(control_url, service_type, "SetAVTransportURI", &inner)
 }
 
+pub fn set_next_av_transport_uri(
+    control_url: &str, urn: &str, next_uri: &str, next_uri_metadata: &str,
+) -> io::Result<String> {
+    let inner = set_next_av_transport_uri_body(next_uri, next_uri_metadata);
+    soap_post(control_url, urn, "SetNextAVTransportURI", &inner)
+}
+
+pub fn set_next_av_transport_uri_body(next_uri: &str, next_uri_metadata: &str) -> String {
+    format!("<InstanceID>0</InstanceID><NextURI>{}</NextURI><NextURIMetaData>{}</NextURIMetaData>",
+        xml_escape(next_uri), xml_escape(next_uri_metadata))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PositionInfo { pub rel_time_ms: Option<u64>, pub track_uri: Option<String> }
+
+pub fn parse_position_info(xml: &str) -> PositionInfo {
+    let track = extract_tag(xml, "TrackURI");
+    PositionInfo { rel_time_ms: parse_hms_to_ms(&extract_tag(xml, "RelTime")), track_uri: (!track.is_empty()).then_some(track) }
+}
+
+pub fn get_position_info_with_service(control_url: &str, service_type: &str) -> io::Result<PositionInfo> {
+    let response = transport_action_with_service(control_url, service_type, "GetPositionInfo", "")?;
+    Ok(parse_position_info(&response))
+}
+
 pub fn play(control_url: &str) -> io::Result<String> {
     transport_action(control_url, "Play", "<Speed>1</Speed>")
 }
@@ -350,6 +375,22 @@ mod tests {
     use std::io::BufRead;
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn builds_next_uri_soap_body_for_set_and_clear() {
+        let set = set_next_av_transport_uri_body("http://host/a?x=1&y=2", "<DIDL><x/></DIDL>");
+        assert!(set.contains("<InstanceID>0</InstanceID>"));
+        assert!(set.contains("<NextURI>http://host/a?x=1&amp;y=2</NextURI>"));
+        assert!(set.contains("&lt;DIDL&gt;&lt;x/&gt;&lt;/DIDL&gt;"));
+        assert!(set_next_av_transport_uri_body("", "").contains("<NextURI></NextURI><NextURIMetaData></NextURIMetaData>"));
+    }
+
+    #[test]
+    fn parses_position_track_uri_and_unescapes_entities() {
+        let info = parse_position_info("<GetPositionInfoResponse><RelTime>00:00:12</RelTime><TrackURI>http://host/a?x=1&amp;y=2</TrackURI></GetPositionInfoResponse>");
+        assert_eq!(info.rel_time_ms, Some(12_000));
+        assert_eq!(info.track_uri.as_deref(), Some("http://host/a?x=1&y=2"));
+    }
 
     #[test]
     fn parses_hms_time_strings() {

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+use std::sync::Mutex;
 use std::time::Duration;
 
 fn connect_control_channel() -> io::Result<(Box<dyn Read>, Box<dyn Write + Send>)> {
@@ -79,13 +80,21 @@ fn write_loop(mut writer: Box<dyn Write + Send>, receiver: mpsc::Receiver<Value>
     }
 }
 
+#[derive(Default)]
+struct PollState { active_url: Option<String>, queued_next_url: Option<String>, queued_next_sample_rate_hz: Option<u32>, sample_rate_hz: u32 }
+
+fn gapless_uri_matches(track_uri: Option<&str>, queued_next_url: Option<&str>) -> bool {
+    matches!((track_uri, queued_next_url), (Some(uri), Some(queued)) if uri == queued)
+}
+
 fn start_reporter(
     sender: mpsc::Sender<Value>,
     device_id: String,
     playback_epoch: u64,
     url: String,
-    sample_rate_hz: u32,
+    _sample_rate_hz: u32,
     service_type: String,
+    poll_state: Arc<Mutex<PollState>>,
     slot: &mut Option<Arc<AtomicBool>>,
 ) {
     let stop = Arc::new(AtomicBool::new(false));
@@ -97,13 +106,31 @@ fn start_reporter(
             let state = soap::get_transport_state_with_service(&url, &service_type)
                 .ok()
                 .flatten();
-            let position = soap::get_position_info_ms_with_service(&url, &service_type)
+            let position = soap::get_position_info_with_service(&url, &service_type)
                 .ok()
-                .flatten();
+                .unwrap_or_default();
+            let transitioned = {
+                let mut state = poll_state.lock().unwrap();
+                if gapless_uri_matches(position.track_uri.as_deref(), state.queued_next_url.as_deref()) {
+                    let uri = position.track_uri.clone().unwrap();
+                    state.active_url = Some(uri.clone());
+                    state.queued_next_url = None;
+                    state.sample_rate_hz = state.queued_next_sample_rate_hz.take().unwrap_or(state.sample_rate_hz);
+                    Some((uri, state.sample_rate_hz))
+                } else { None }
+            };
+            if let Some((uri, _)) = transitioned.as_ref() {
+                observed_playing = true;
+                stopped_streak = 0;
+                let _ = sender.send(json!({"jsonrpc":"2.0","method":"output.gapless_transitioned","params":{"device_id":device_id,"playback_epoch":playback_epoch,"source_url":uri}}));
+            }
             if state.as_deref() == Some("PLAYING") {
                 observed_playing = true;
                 stopped_streak = 0;
-                if let Some(position_ms) = position {
+                if transitioned.is_none()
+                    && let Some(position_ms) = position.rel_time_ms
+                {
+                    let sample_rate_hz = poll_state.lock().unwrap().sample_rate_hz;
                     let frames = position_ms.saturating_mul(u64::from(sample_rate_hz)) / 1000;
                     if sender
                         .send(ipc::clock_feedback_notification(
@@ -184,6 +211,7 @@ fn run() -> io::Result<()> {
     let mut active_pipe_stop: Option<Arc<AtomicBool>> = None;
     let mut active_reporter_stop: Option<Arc<AtomicBool>> = None;
     let mut devices: HashMap<String, ssdp::Device> = HashMap::new();
+    let poll_state = Arc::new(Mutex::new(PollState::default()));
 
     loop {
         let Some(message) = ipc::read_message(&mut channel)? else {
@@ -218,6 +246,7 @@ fn run() -> io::Result<()> {
                 enumerate_devices_payload(&found)
             }
             "output.prepare_stream" => {
+                { let mut state = poll_state.lock().unwrap(); state.queued_next_url = None; state.queued_next_sample_rate_hz = None; }
                 if let Some(previous_device_id) = active_device_id.as_deref() {
                     if let Some(previous_device) = devices.get(previous_device_id) {
                         let _ = soap::stop_with_service(
@@ -290,6 +319,7 @@ fn run() -> io::Result<()> {
                         });
                         match operation {
                             Ok(_) => {
+                                { let mut state = poll_state.lock().unwrap(); state.active_url = Some(source_url.to_owned()); state.sample_rate_hz = sample_rate_hz; }
                                 start_reporter(
                                     sender.clone(),
                                     device.udn.clone(),
@@ -297,6 +327,7 @@ fn run() -> io::Result<()> {
                                     device.avtransport.clone(),
                                     sample_rate_hz,
                                     device.avtransport_service_type.clone(),
+                                    Arc::clone(&poll_state),
                                     &mut active_reporter_stop,
                                 );
                                 active_device_id = requested_device_id;
@@ -392,6 +423,7 @@ fn run() -> io::Result<()> {
                             server.stop();
                             json!({"accepted": false, "error": error.to_string()})
                         } else {
+                            { let mut state = poll_state.lock().unwrap(); state.active_url = Some(url.clone()); state.sample_rate_hz = spec.sample_rate_hz; }
                             start_reporter(
                                 sender.clone(),
                                 device.udn.clone(),
@@ -399,6 +431,7 @@ fn run() -> io::Result<()> {
                                 device.avtransport.clone(),
                                 spec.sample_rate_hz,
                                 device.avtransport_service_type.clone(),
+                                Arc::clone(&poll_state),
                                 &mut active_reporter_stop,
                             );
                             active_stream = Some(server);
@@ -423,6 +456,26 @@ fn run() -> io::Result<()> {
             "output.set_volume" => {
                 // SoraAudio FixedFullScale invariant: never apply software attenuation.
                 json!({ "volume": 1.0, "fixed_full_scale": true })
+            }
+            "output.set_next_uri" => {
+                let requested = params.get("device_id").and_then(Value::as_str).or(active_device_id.as_deref());
+                let device = requested.and_then(|id| devices.get(id));
+                let source_url = params.get("source_url").and_then(Value::as_str).unwrap_or("");
+                if let Some(device) = device.filter(|device| !device.avtransport.is_empty()) {
+                    let metadata = if source_url.is_empty() { String::new() } else {
+                        let mime = params.get("mime_type").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or("audio/flac");
+                        let mime = if !device.connection_manager.is_empty() {
+                            soap::get_protocol_info(&device.connection_manager, &device.connection_manager_service_type).ok()
+                                .and_then(|sinks| soap::extract_sink_mime_types(&sinks).into_iter().find(|supported| supported.eq_ignore_ascii_case(mime)))
+                                .unwrap_or_else(|| mime.to_owned())
+                        } else { mime.to_owned() };
+                        soap::didl_lite_full(params.get("title").and_then(Value::as_str).unwrap_or(""), params.get("artist").and_then(Value::as_str).unwrap_or(""), params.get("album").and_then(Value::as_str).unwrap_or(""), source_url, &mime, params.get("file_size_bytes").and_then(Value::as_u64), params.get("duration_ms").and_then(Value::as_u64))
+                    };
+                    match soap::set_next_av_transport_uri(&device.avtransport, &device.avtransport_service_type, source_url, &metadata) {
+                        Ok(_) => { let mut state = poll_state.lock().unwrap(); state.queued_next_url = (!source_url.is_empty()).then(|| source_url.to_owned()); state.queued_next_sample_rate_hz = params.get("sample_rate_hz").and_then(Value::as_u64).map(|v| v as u32); json!({"ok":true,"supported":true}) }
+                        Err(error) => { let mut state = poll_state.lock().unwrap(); state.queued_next_url = None; state.queued_next_sample_rate_hz = None; json!({"ok":true,"supported":false,"reason":error.to_string()}) }
+                    }
+                } else { json!({"ok":true,"supported":false,"reason":"no active AVTransport device"}) }
             }
             "output.flush" => {
                 if let Some(epoch) = params.get("epoch").and_then(Value::as_u64) {
@@ -456,6 +509,7 @@ fn run() -> io::Result<()> {
                 })
             }
             "output.stop" => {
+                { let mut state = poll_state.lock().unwrap(); state.queued_next_url = None; state.queued_next_sample_rate_hz = None; }
                 let device_id = params
                     .get("device_id")
                     .and_then(Value::as_str)
@@ -514,5 +568,12 @@ mod tests {
         let payload = enumerate_devices_payload(&devices);
         assert_eq!(payload["devices"][0]["device_id"], "uuid:renderer-1");
         assert_eq!(payload["devices"][0]["display_name"], "Salon DAC");
+    }
+
+    #[test]
+    fn detects_gapless_track_uri_match() {
+        assert!(gapless_uri_matches(Some("http://x/next"), Some("http://x/next")));
+        assert!(!gapless_uri_matches(Some("http://x/current"), Some("http://x/next")));
+        assert!(!gapless_uri_matches(None, Some("http://x/next")));
     }
 }
