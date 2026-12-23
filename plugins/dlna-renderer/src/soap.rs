@@ -79,18 +79,40 @@ pub fn didl_lite_with_size(
     mime_type: &str,
     file_size_bytes: Option<u64>,
 ) -> String {
+    didl_lite_full(
+        title,
+        artist,
+        "",
+        stream_url,
+        mime_type,
+        file_size_bytes,
+        None,
+    )
+}
+
+pub fn didl_lite_full(
+    title: &str,
+    artist: &str,
+    album: &str,
+    stream_url: &str,
+    mime_type: &str,
+    file_size_bytes: Option<u64>,
+    duration_ms: Option<u64>,
+) -> String {
     let size_attr = file_size_bytes
         .map(|size| format!(" size=\"{size}\""))
         .unwrap_or_default();
+    let duration_attr = duration_ms
+        .filter(|duration| *duration > 0)
+        .map(|duration| format!(" duration=\"{}\"", format_ms_to_hms(duration)))
+        .unwrap_or_default();
+    let album_element = if album.is_empty() {
+        String::new()
+    } else {
+        format!("<upnp:album>{}</upnp:album>", xml_escape(album))
+    };
     format!(
-        "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" \
-xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
-xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">\
-<item id=\"0\" parentID=\"-1\" restricted=\"1\">\
-<dc:title>{}</dc:title><dc:creator>{}</dc:creator>\
-<upnp:class>object.item.audioItem.musicTrack</upnp:class>\
-<res{size_attr} protocolInfo=\"http-get:*:{}:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\">{}</res>\
-</item></DIDL-Lite>",
+        "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"><item id=\"0\" parentID=\"-1\" restricted=\"1\"><dc:title>{}</dc:title><dc:creator>{}</dc:creator>{album_element}<upnp:class>object.item.audioItem.musicTrack</upnp:class><res{size_attr}{duration_attr} protocolInfo=\"http-get:*:{}:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\">{}</res></item></DIDL-Lite>",
         xml_escape(title),
         xml_escape(artist),
         xml_escape(mime_type),
@@ -168,12 +190,38 @@ pub fn set_av_transport_uri_with_service_and_size(
     mime_type: &str,
     file_size_bytes: Option<u64>,
 ) -> io::Result<String> {
-    let metadata = xml_escape(&didl_lite_with_size(
+    set_av_transport_uri_full(
+        control_url,
+        service_type,
+        stream_url,
         title,
         artist,
+        "",
+        mime_type,
+        file_size_bytes,
+        None,
+    )
+}
+
+pub fn set_av_transport_uri_full(
+    control_url: &str,
+    service_type: &str,
+    stream_url: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    mime_type: &str,
+    file_size_bytes: Option<u64>,
+    duration_ms: Option<u64>,
+) -> io::Result<String> {
+    let metadata = xml_escape(&didl_lite_full(
+        title,
+        artist,
+        album,
         stream_url,
         mime_type,
         file_size_bytes,
+        duration_ms,
     ));
     let inner = format!(
         "<InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI><CurrentURIMetaData>{metadata}</CurrentURIMetaData>",
@@ -191,6 +239,9 @@ pub fn play_with_service(control_url: &str, service_type: &str) -> io::Result<St
 pub fn pause(control_url: &str) -> io::Result<String> {
     transport_action(control_url, "Pause", "")
 }
+pub fn pause_with_service(control_url: &str, service_type: &str) -> io::Result<String> {
+    transport_action_with_service(control_url, service_type, "Pause", "")
+}
 pub fn stop(control_url: &str) -> io::Result<String> {
     transport_action(control_url, "Stop", "")
 }
@@ -198,8 +249,20 @@ pub fn stop_with_service(control_url: &str, service_type: &str) -> io::Result<St
     transport_action_with_service(control_url, service_type, "Stop", "")
 }
 pub fn seek(control_url: &str, target_ms: u64) -> io::Result<String> {
-    transport_action(
+    seek_with_service(
         control_url,
+        "urn:schemas-upnp-org:service:AVTransport:1",
+        target_ms,
+    )
+}
+pub fn seek_with_service(
+    control_url: &str,
+    service_type: &str,
+    target_ms: u64,
+) -> io::Result<String> {
+    transport_action_with_service(
+        control_url,
+        service_type,
         "Seek",
         &format!(
             "<Unit>REL_TIME</Unit><Target>{}</Target>",
@@ -219,6 +282,16 @@ pub fn get_position_info_ms_with_service(
 ) -> io::Result<Option<u64>> {
     let response = transport_action_with_service(control_url, service_type, "GetPositionInfo", "")?;
     Ok(parse_hms_to_ms(&extract_tag(&response, "RelTime")))
+}
+
+pub fn get_transport_state_with_service(
+    control_url: &str,
+    service_type: &str,
+) -> io::Result<Option<String>> {
+    let response =
+        transport_action_with_service(control_url, service_type, "GetTransportInfo", "")?;
+    let state = extract_tag(&response, "CurrentTransportState");
+    Ok((!state.is_empty()).then_some(state))
 }
 
 pub fn get_protocol_info(control_url: &str, service_type: &str) -> io::Result<Vec<String>> {
@@ -338,8 +411,99 @@ mod tests {
         assert!(dsf.contains(
             "protocolInfo=\"http-get:*:audio/x-dsf:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\""
         ));
-        let sized = didl_lite_with_size("T", "A", "http://host/track_01.wav", "audio/wav", Some(441044));
+        let sized = didl_lite_with_size(
+            "T",
+            "A",
+            "http://host/track_01.wav",
+            "audio/wav",
+            Some(441044),
+        );
         assert!(sized.contains("size=\"441044\""));
+    }
+
+    #[test]
+    fn full_didl_includes_album_duration_size_and_flags() {
+        let didl = didl_lite_full(
+            "Title",
+            "Artist",
+            "A & <B>",
+            "http://host/track",
+            "audio/wav",
+            Some(1234),
+            Some(248_000),
+        );
+        assert!(didl.contains("<upnp:album>A &amp; &lt;B&gt;</upnp:album>"));
+        assert!(didl.contains("duration=\"00:04:08\""));
+        assert!(didl.contains("size=\"1234\""));
+        assert!(didl.contains("DLNA.ORG_FLAGS=01700000000000000000000000000000"));
+    }
+
+    #[test]
+    fn avtransport_three_uses_service_for_transport_actions() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let mut actions = Vec::new();
+            for _ in 0..5 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    headers.push_str(&line);
+                }
+                actions.push(
+                    headers
+                        .lines()
+                        .find(|line| line.to_ascii_lowercase().starts_with("soapaction:"))
+                        .unwrap()
+                        .to_owned(),
+                );
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let mut request_body = vec![0; content_length];
+                reader.read_exact(&mut request_body).unwrap();
+                let response =
+                    "<Response><CurrentTransportState>PLAYING</CurrentTransportState></Response>";
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                )
+                .unwrap();
+            }
+            actions
+        });
+        let url = format!("http://127.0.0.1:{port}/ctl");
+        let service = "urn:schemas-upnp-org:service:AVTransport:3";
+        play_with_service(&url, service).unwrap();
+        pause_with_service(&url, service).unwrap();
+        seek_with_service(&url, service, 1000).unwrap();
+        stop_with_service(&url, service).unwrap();
+        assert_eq!(
+            get_transport_state_with_service(&url, service)
+                .unwrap()
+                .as_deref(),
+            Some("PLAYING")
+        );
+        let actions = server.join().unwrap();
+        for (header, action) in
+            actions
+                .iter()
+                .zip(["Play", "Pause", "Seek", "Stop", "GetTransportInfo"])
+        {
+            assert_eq!(header, &format!("SOAPACTION: \"{service}#{action}\""));
+        }
     }
 
     #[test]
@@ -358,6 +522,16 @@ mod tests {
                 }
                 headers.push_str(&line);
             }
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            let mut request_body = vec![0; content_length];
+            reader.read_exact(&mut request_body).unwrap();
             let response = "<GetProtocolInfoResponse><Source></Source><Sink>http-get:*:audio/flac:*,http-get:*:audio/x-dsf:*</Sink></GetProtocolInfoResponse>";
             write!(
                 socket,

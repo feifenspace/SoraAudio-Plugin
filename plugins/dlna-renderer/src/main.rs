@@ -81,6 +81,8 @@ fn write_loop(mut writer: Box<dyn Write + Send>, receiver: mpsc::Receiver<Value>
 
 fn start_reporter(
     sender: mpsc::Sender<Value>,
+    device_id: String,
+    playback_epoch: u64,
     url: String,
     sample_rate_hz: u32,
     service_type: String,
@@ -89,19 +91,39 @@ fn start_reporter(
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
     std::thread::spawn(move || {
-        while !flag.load(Ordering::Relaxed) {
-            if let Ok(Some(position_ms)) =
-                soap::get_position_info_ms_with_service(&url, &service_type)
+        let mut observed_playing = false;
+        let mut stopped_streak = 0u8;
+        while !flag.load(Ordering::Acquire) {
+            let state = soap::get_transport_state_with_service(&url, &service_type)
+                .ok()
+                .flatten();
+            let position = soap::get_position_info_ms_with_service(&url, &service_type)
+                .ok()
+                .flatten();
+            if state.as_deref() == Some("PLAYING") {
+                observed_playing = true;
+                stopped_streak = 0;
+                if let Some(position_ms) = position {
+                    let frames = position_ms.saturating_mul(u64::from(sample_rate_hz)) / 1000;
+                    if sender
+                        .send(ipc::clock_feedback_notification(
+                            frames,
+                            ipc::now_monotonic_ns(),
+                            0.0,
+                        ))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            } else if matches!(state.as_deref(), Some("PAUSED_PLAYBACK" | "TRANSITIONING")) {
+                stopped_streak = 0;
+            } else if observed_playing
+                && matches!(state.as_deref(), Some("STOPPED" | "NO_MEDIA_PRESENT"))
             {
-                let frames = position_ms.saturating_mul(u64::from(sample_rate_hz)) / 1000;
-                if sender
-                    .send(ipc::clock_feedback_notification(
-                        frames,
-                        ipc::now_monotonic_ns(),
-                        0.0,
-                    ))
-                    .is_err()
-                {
+                stopped_streak = stopped_streak.saturating_add(1);
+                if stopped_streak >= 2 && !flag.load(Ordering::Acquire) {
+                    let _ = sender.send(ipc::track_ended_notification(&device_id, playback_epoch));
                     break;
                 }
             }
@@ -118,7 +140,7 @@ fn transport_result<F>(
     action: F,
 ) -> Value
 where
-    F: FnOnce(&str) -> io::Result<String>,
+    F: FnOnce(&ssdp::Device) -> io::Result<String>,
 {
     let result = params
         .get("device_id")
@@ -127,7 +149,7 @@ where
         .and_then(|id| devices.get(id))
         .filter(|device| !device.avtransport.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no active AVTransport device"))
-        .and_then(|device| action(&device.avtransport));
+        .and_then(action);
     match result {
         Ok(_) => json!({"accepted": true}),
         Err(error) => json!({"accepted": false, "error": error.to_string()}),
@@ -230,23 +252,37 @@ fn run() -> io::Result<()> {
                 {
                     let title = params.get("title").and_then(Value::as_str).unwrap_or("");
                     let artist = params.get("artist").and_then(Value::as_str).unwrap_or("");
+                    let album = params.get("album").and_then(Value::as_str).unwrap_or("");
+                    let duration_ms = params.get("duration_ms").and_then(Value::as_u64);
+                    let playback_epoch = params
+                        .get("playback_epoch")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
                     let mime_type = params
                         .get("mime_type")
                         .and_then(Value::as_str)
                         .filter(|value| !value.is_empty())
                         .unwrap_or("audio/flac");
+                    let sample_rate_hz = params
+                        .get("sample_rate_hz")
+                        .and_then(Value::as_u64)
+                        .filter(|rate| *rate > 0)
+                        .unwrap_or(44_100) as u32;
                     let file_size_bytes = params.get("file_size_bytes").and_then(Value::as_u64);
                     if let Some(device) = device {
-                        let operation = soap::set_av_transport_uri_with_service_and_size(
+                        let operation = soap::set_av_transport_uri_full(
                             &device.avtransport,
                             &device.avtransport_service_type,
                             source_url,
                             title,
                             artist,
+                            album,
                             mime_type,
                             file_size_bytes,
+                            duration_ms,
                         )
                         .and_then(|_| {
+                            std::thread::sleep(Duration::from_millis(200));
                             soap::play_with_service(
                                 &device.avtransport,
                                 &device.avtransport_service_type,
@@ -256,8 +292,10 @@ fn run() -> io::Result<()> {
                             Ok(_) => {
                                 start_reporter(
                                     sender.clone(),
+                                    device.udn.clone(),
+                                    playback_epoch,
                                     device.avtransport.clone(),
-                                    44_100,
+                                    sample_rate_hz,
                                     device.avtransport_service_type.clone(),
                                     &mut active_reporter_stop,
                                 );
@@ -292,6 +330,17 @@ fn run() -> io::Result<()> {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned();
+                    let album = params
+                        .get("album")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let duration_ms = params.get("duration_ms").and_then(Value::as_u64);
+                    let file_size_bytes = params.get("file_size_bytes").and_then(Value::as_u64);
+                    let playback_epoch = params
+                        .get("playback_epoch")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
                     let server = stream_server::StreamServer::start(spec)?;
                     let stop_flag = Arc::new(AtomicBool::new(false));
                     if let Some(pipe_path) = params
@@ -323,13 +372,16 @@ fn run() -> io::Result<()> {
                     }
                     let url = server.url().to_owned();
                     if let Some(device) = device.as_ref() {
-                        if let Err(error) = soap::set_av_transport_uri_with_service(
+                        if let Err(error) = soap::set_av_transport_uri_full(
                             &device.avtransport,
                             &device.avtransport_service_type,
                             &url,
                             &title,
                             &artist,
+                            &album,
                             "audio/wav",
+                            file_size_bytes,
+                            duration_ms,
                         )
                         .and_then(|_| {
                             soap::play_with_service(
@@ -342,6 +394,8 @@ fn run() -> io::Result<()> {
                         } else {
                             start_reporter(
                                 sender.clone(),
+                                device.udn.clone(),
+                                playback_epoch,
                                 device.avtransport.clone(),
                                 spec.sample_rate_hz,
                                 device.avtransport_service_type.clone(),
@@ -379,18 +433,26 @@ fn run() -> io::Result<()> {
                 json!({ "flushed": true })
             }
             "output.pause" => {
-                transport_result(&devices, active_device_id.as_deref(), params, soap::pause)
+                transport_result(&devices, active_device_id.as_deref(), params, |device| {
+                    soap::pause_with_service(&device.avtransport, &device.avtransport_service_type)
+                })
             }
             "output.resume" | "output.play" => {
-                transport_result(&devices, active_device_id.as_deref(), params, soap::play)
+                transport_result(&devices, active_device_id.as_deref(), params, |device| {
+                    soap::play_with_service(&device.avtransport, &device.avtransport_service_type)
+                })
             }
             "output.seek" => {
                 let target = params
                     .get("position_ms")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                transport_result(&devices, active_device_id.as_deref(), params, |url| {
-                    soap::seek(url, target)
+                transport_result(&devices, active_device_id.as_deref(), params, |device| {
+                    soap::seek_with_service(
+                        &device.avtransport,
+                        &device.avtransport_service_type,
+                        target,
+                    )
                 })
             }
             "output.stop" => {

@@ -169,6 +169,14 @@ pub fn clock_feedback_notification(
     })
 }
 
+pub fn track_ended_notification(device_id: &str, playback_epoch: u64) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "output.track_ended",
+        "params": { "device_id": device_id, "playback_epoch": playback_epoch }
+    })
+}
+
 pub fn now_monotonic_ns() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -201,6 +209,17 @@ mod tests {
                 "jsonrpc": "2.0",
                 "method": "output.clock_feedback",
                 "params": {"rendered_output_frames": 12, "host_monotonic_ns": 34, "protocol_latency_ms": 5.0}
+            })
+        );
+    }
+
+    #[test]
+    fn track_ended_has_expected_json_rpc_shape() {
+        assert_eq!(
+            track_ended_notification("uuid:device", 42),
+            json!({
+                "jsonrpc": "2.0", "method": "output.track_ended",
+                "params": { "device_id": "uuid:device", "playback_epoch": 42 }
             })
         );
     }
