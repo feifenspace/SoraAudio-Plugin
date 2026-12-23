@@ -93,13 +93,19 @@ fn start_reporter(
     *slot = Some(stop);
 }
 
-fn transport_result<F>(devices: &HashMap<String, ssdp::Device>, params: &Value, action: F) -> Value
+fn transport_result<F>(
+    devices: &HashMap<String, ssdp::Device>,
+    active_device_id: Option<&str>,
+    params: &Value,
+    action: F,
+) -> Value
 where
     F: FnOnce(&str) -> io::Result<String>,
 {
     let result = params
         .get("device_id")
         .and_then(Value::as_str)
+        .or(active_device_id)
         .and_then(|id| devices.get(id))
         .filter(|device| !device.avtransport.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no active AVTransport device"))
@@ -283,14 +289,20 @@ fn run() -> io::Result<()> {
                 }
                 json!({ "flushed": true })
             }
-            "output.pause" => transport_result(&devices, params, soap::pause),
-            "output.resume" | "output.play" => transport_result(&devices, params, soap::play),
+            "output.pause" => {
+                transport_result(&devices, active_device_id.as_deref(), params, soap::pause)
+            }
+            "output.resume" | "output.play" => {
+                transport_result(&devices, active_device_id.as_deref(), params, soap::play)
+            }
             "output.seek" => {
                 let target = params
                     .get("position_ms")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                transport_result(&devices, params, |url| soap::seek(url, target))
+                transport_result(&devices, active_device_id.as_deref(), params, |url| {
+                    soap::seek(url, target)
+                })
             }
             "output.stop" => {
                 let device_id = params
