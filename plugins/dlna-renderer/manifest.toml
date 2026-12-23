@@ -1,0 +1,23 @@
+schema_version = 1
+
+[plugin]
+id = "org.soraaudio.dlna-renderer"
+name = "SoraAudio DLNA Renderer"
+version = "0.1.0"
+api_version = "^1.0"
+description = "Cast SoraAudio playback to LAN UPnP/DLNA MediaRenderer devices."
+authors = ["SoraAudio Plugin Contributors"]
+license = "MIT OR Apache-2.0"
+source_url = "https://github.com/feifenspace/SoraAudio-Plugin/tree/main/plugins/dlna-renderer"
+privacy_summary = "Only communicates on the local network (SSDP, SOAP, HTTP audio stream) with discovered DLNA renderers."
+
+[runtime]
+kind = "external_ipc"
+entrypoint = "soraaudio-dlna-renderer"
+
+[provides]
+roles = ["protocol_output_bridge"]
+default_priority = 40
+
+[permissions]
+capabilities = ["output:register", "network:lan_discovery", "network:outbound", "zone:read"]

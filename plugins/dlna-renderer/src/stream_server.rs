@@ -1,0 +1,320 @@
+//! Bounded HTTP/1.1 WAV/LPCM streaming server for Channel B audio packets.
+
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
+
+const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
+const UNKNOWN_WAV_DATA_SIZE: u32 = 0xFFFF_FF00;
+
+#[derive(Debug, Clone, Copy)]
+pub struct AudioSpec {
+    pub sample_rate_hz: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+}
+
+impl Default for AudioSpec {
+    fn default() -> Self {
+        Self {
+            sample_rate_hz: 44_100,
+            channels: 2,
+            bits_per_sample: 16,
+        }
+    }
+}
+
+pub fn wav_header(data_bytes: u32, spec: AudioSpec) -> [u8; 44] {
+    let mut header = [0u8; 44];
+    let byte_rate = spec
+        .sample_rate_hz
+        .saturating_mul(u32::from(spec.channels))
+        .saturating_mul(u32::from(spec.bits_per_sample))
+        / 8;
+    let block_align = spec.channels.saturating_mul(spec.bits_per_sample) / 8;
+
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&data_bytes.saturating_add(36).to_le_bytes());
+    header[8..12].copy_from_slice(b"WAVE");
+    header[12..16].copy_from_slice(b"fmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1u16.to_le_bytes());
+    header[22..24].copy_from_slice(&spec.channels.to_le_bytes());
+    header[24..28].copy_from_slice(&spec.sample_rate_hz.to_le_bytes());
+    header[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    header[32..34].copy_from_slice(&block_align.to_le_bytes());
+    header[34..36].copy_from_slice(&spec.bits_per_sample.to_le_bytes());
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+    header
+}
+
+struct QueueState {
+    epoch: u64,
+    closed: bool,
+    bytes_queued: usize,
+    chunks: VecDeque<Vec<u8>>,
+}
+
+struct SharedStream {
+    state: Mutex<QueueState>,
+    notify: Condvar,
+    shutdown: AtomicBool,
+    active_epoch: AtomicU64,
+    spec: AudioSpec,
+}
+
+#[derive(Clone)]
+pub struct StreamServer {
+    shared: Arc<SharedStream>,
+    url: String,
+}
+
+impl StreamServer {
+    pub fn start(spec: AudioSpec) -> std::io::Result<Self> {
+        let listener = TcpListener::bind("0.0.0.0:0")?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let url = format!("http://{}:{port}/audio.wav", detect_local_ipv4());
+
+        let shared = Arc::new(SharedStream {
+            state: Mutex::new(QueueState {
+                epoch: 0,
+                closed: false,
+                bytes_queued: 0,
+                chunks: VecDeque::new(),
+            }),
+            notify: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            active_epoch: AtomicU64::new(0),
+            spec,
+        });
+
+        let accept_shared = Arc::clone(&shared);
+        thread::spawn(move || {
+            while !accept_shared.shutdown.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let client_shared = Arc::clone(&accept_shared);
+                        thread::spawn(move || serve_client(stream, &client_shared));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self { shared, url })
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn set_epoch(&self, epoch: u64) {
+        self.shared.active_epoch.store(epoch, Ordering::SeqCst);
+        if let Ok(mut state) = self.shared.state.lock() {
+            if state.epoch != epoch {
+                state.epoch = epoch;
+                state.chunks.clear();
+                state.bytes_queued = 0;
+                state.closed = false;
+                self.shared.notify.notify_all();
+            }
+        }
+    }
+
+    pub fn push(&self, epoch: u64, payload: &[u8]) {
+        if payload.is_empty() || self.shared.active_epoch.load(Ordering::SeqCst) != epoch {
+            return;
+        }
+        if let Ok(mut state) = self.shared.state.lock() {
+            if state.epoch != epoch || state.closed {
+                return;
+            }
+            while state.bytes_queued + payload.len() > MAX_QUEUED_BYTES {
+                if let Some(dropped) = state.chunks.pop_front() {
+                    state.bytes_queued = state.bytes_queued.saturating_sub(dropped.len());
+                } else {
+                    break;
+                }
+            }
+            state.bytes_queued += payload.len();
+            state.chunks.push_back(payload.to_vec());
+            self.shared.notify.notify_all();
+        }
+    }
+
+    pub fn finish_epoch(&self, epoch: u64) {
+        if let Ok(mut state) = self.shared.state.lock() {
+            if state.epoch == epoch {
+                state.closed = true;
+                self.shared.notify.notify_all();
+            }
+        }
+    }
+
+    pub fn stop(&self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        if let Ok(mut state) = self.shared.state.lock() {
+            state.closed = true;
+            state.chunks.clear();
+            state.bytes_queued = 0;
+            self.shared.notify.notify_all();
+        }
+    }
+}
+
+fn detect_local_ipv4() -> String {
+    UdpSocket::bind("0.0.0.0:0")
+        .and_then(|socket| {
+            socket.connect("192.0.2.1:9")?;
+            socket.local_addr()
+        })
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_owned())
+}
+
+fn write_chunk(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
+    write!(stream, "{:x}\r\n", data.len())?;
+    stream.write_all(data)?;
+    stream.write_all(b"\r\n")
+}
+
+fn serve_client(mut stream: TcpStream, shared: &SharedStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut request = [0u8; 2048];
+    let _ = stream.read(&mut request);
+    let request_text = String::from_utf8_lossy(&request);
+    let is_head = request_text.starts_with("HEAD ");
+
+    let headers = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: audio/wav\r\n",
+        "transferMode.dlna.org: Streaming\r\n",
+        "contentFeatures.dlna.org: DLNA.ORG_OP=01;DLNA.ORG_CI=0\r\n",
+        "Connection: close\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n"
+    );
+    if stream.write_all(headers.as_bytes()).is_err() {
+        return;
+    }
+    if is_head {
+        let _ = stream.write_all(b"0\r\n\r\n");
+        return;
+    }
+
+    let wav = wav_header(UNKNOWN_WAV_DATA_SIZE, shared.spec);
+    if write_chunk(&mut stream, &wav).is_err() {
+        return;
+    }
+
+    let client_epoch = shared.active_epoch.load(Ordering::SeqCst);
+    loop {
+        if shared.shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        let next_chunk = {
+            let mut guard = match shared.state.lock() {
+                Ok(guard) => guard,
+                Err(_) => break,
+            };
+            while guard.chunks.is_empty()
+                && !guard.closed
+                && guard.epoch == client_epoch
+                && !shared.shutdown.load(Ordering::Relaxed)
+            {
+                let (new_guard, _) = match shared
+                    .notify
+                    .wait_timeout(guard, Duration::from_millis(200))
+                {
+                    Ok(res) => res,
+                    Err(_) => return,
+                };
+                guard = new_guard;
+            }
+            if guard.epoch != client_epoch {
+                break;
+            }
+            if let Some(chunk) = guard.chunks.pop_front() {
+                guard.bytes_queued = guard.bytes_queued.saturating_sub(chunk.len());
+                Some(chunk)
+            } else if guard.closed || shared.shutdown.load(Ordering::Relaxed) {
+                break;
+            } else {
+                None
+            }
+        };
+
+        if let Some(chunk) = next_chunk {
+            if write_chunk(&mut stream, &chunk).is_err() {
+                break;
+            }
+        }
+    }
+
+    let _ = stream.write_all(b"0\r\n\r\n");
+    let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wav_header_encodes_expected_pcm_metadata() {
+        let header = wav_header(
+            100,
+            AudioSpec {
+                sample_rate_hz: 48_000,
+                channels: 2,
+                bits_per_sample: 16,
+            },
+        );
+        assert_eq!(&header[0..4], b"RIFF");
+        assert_eq!(&header[8..12], b"WAVE");
+        assert_eq!(u32::from_le_bytes(header[24..28].try_into().unwrap()), 48_000);
+        assert_eq!(u16::from_le_bytes(header[22..24].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(header[34..36].try_into().unwrap()), 16);
+    }
+
+    #[test]
+    fn stream_filters_stale_epochs_and_streams_current_epoch() {
+        let server = StreamServer::start(AudioSpec::default()).unwrap();
+        server.set_epoch(5);
+        server.push(4, b"stale");
+        server.push(5, b"ABCD");
+        server.finish_epoch(5);
+
+        let port: u16 = server
+            .url()
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .write_all(b"GET /audio.wav HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        server.stop();
+
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.contains("Content-Type: audio/wav"));
+        assert!(text.contains("transferMode.dlna.org: Streaming"));
+        assert!(text.contains("RIFF"));
+        assert!(text.contains("ABCD"));
+        assert!(!text.contains("stale"));
+    }
+}
