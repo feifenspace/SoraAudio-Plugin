@@ -14,6 +14,7 @@ pub struct Device {
     pub connection_manager: String,
     pub avtransport_service_type: String,
     pub connection_manager_service_type: String,
+    pub sink_mime_types: Vec<String>,
 }
 
 pub fn xml_escape(input: &str) -> String {
@@ -109,6 +110,8 @@ pub fn discover(timeout: Duration) -> Vec<Device> {
 
     for target in [
         "urn:schemas-upnp-org:device:MediaRenderer:1",
+        "urn:schemas-upnp-org:device:MediaRenderer:2",
+        "urn:schemas-upnp-org:device:MediaRenderer:3",
         "urn:schemas-upnp-org:service:AVTransport:1",
     ] {
         let packet = format!(
@@ -130,7 +133,18 @@ pub fn discover(timeout: Duration) -> Vec<Device> {
             if let Some(location) = location {
                 if !devices.iter().any(|d: &Device| d.location == location) {
                     if let Ok(xml) = crate::soap::http_get(&location) {
-                        devices.push(parse_description(&xml, &location));
+                        let mut device = parse_description(&xml, &location);
+                        if !device.udn.is_empty() && !device.avtransport.is_empty() {
+                            if !device.connection_manager.is_empty() {
+                                device.sink_mime_types = crate::soap::get_protocol_info(
+                                    &device.connection_manager,
+                                    &device.connection_manager_service_type,
+                                )
+                                .map(|sinks| crate::soap::extract_sink_mime_types(&sinks))
+                                .unwrap_or_default();
+                            }
+                            devices.push(device);
+                        }
                     }
                 }
             }

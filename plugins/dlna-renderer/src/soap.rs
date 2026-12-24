@@ -2,7 +2,7 @@
 
 use crate::ssdp::{extract_tag, xml_escape};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -21,7 +21,13 @@ fn connect_host(host_port: &str) -> io::Result<TcpStream> {
     } else {
         format!("{host_port}:80")
     };
-    let stream = TcpStream::connect(target)?;
+    let address = target.to_socket_addrs()?.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "host resolved to no addresses",
+        )
+    })?;
+    let stream = TcpStream::connect_timeout(&address, HTTP_TIMEOUT)?;
     let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
     Ok(stream)
@@ -36,7 +42,73 @@ pub fn http_get(url: &str) -> io::Result<String> {
     )?;
     let mut response = String::new();
     stream.read_to_string(&mut response)?;
-    Ok(response.split_once("\r\n\r\n").map(|(_, body)| body.to_owned()).unwrap_or_default())
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap_or(("", ""));
+    Ok(if is_chunked(headers) {
+        decode_chunked_body(body)
+    } else {
+        body.to_owned()
+    })
+}
+
+fn is_chunked(headers: &str) -> bool {
+    headers.lines().any(|line| {
+        line.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && line.to_ascii_lowercase().contains("chunked")
+    })
+}
+
+pub fn decode_chunked_body(raw: &str) -> String {
+    let mut rest = raw;
+    let mut decoded = Vec::new();
+    loop {
+        let Some((size, remaining)) = rest.split_once("\r\n") else {
+            break;
+        };
+        let size = size.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size, 16) else {
+            break;
+        };
+        if size == 0 {
+            break;
+        }
+        if remaining.len() < size || remaining.as_bytes().get(size..size + 2) != Some(b"\r\n") {
+            break;
+        }
+        decoded.extend_from_slice(&remaining.as_bytes()[..size]);
+        rest = &remaining[size + 2..];
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+pub fn negotiate_mime_type(requested: &str, supported: &[String]) -> String {
+    if let Some(found) = supported
+        .iter()
+        .find(|mime| mime.eq_ignore_ascii_case(requested))
+    {
+        return found.clone();
+    }
+    let alias = match requested.to_ascii_lowercase().as_str() {
+        "audio/wav" => "audio/x-wav",
+        "audio/x-wav" => "audio/wav",
+        "audio/flac" => "audio/x-flac",
+        "audio/x-flac" => "audio/flac",
+        "audio/dsf" => "audio/x-dsf",
+        "audio/x-dsf" => "audio/dsf",
+        "audio/dff" => "audio/x-dff",
+        "audio/x-dff" => "audio/dff",
+        "audio/aiff" => "audio/x-aiff",
+        "audio/x-aiff" => "audio/aiff",
+        "audio/alac" => "audio/x-alac",
+        "audio/x-alac" => "audio/alac",
+        "audio/mp4" => "audio/m4a",
+        "audio/m4a" => "audio/mp4",
+        _ => return requested.to_owned(),
+    };
+    supported
+        .iter()
+        .find(|mime| mime.eq_ignore_ascii_case(alias))
+        .cloned()
+        .unwrap_or_else(|| requested.to_owned())
 }
 
 pub fn soap_envelope(service: &str, action: &str, inner_xml: &str) -> String {
@@ -67,11 +139,23 @@ pub fn soap_post(
     let status = headers.lines().next().unwrap_or("");
     if !status.contains(" 200 ") && !status.contains(" 201 ") {
         let code = extract_tag(response_body, "errorCode");
-        return Err(io::Error::other(if code.is_empty() { format!("UPnP HTTP failure {status}: {response_body}") } else { format!("UPnP error {code}: {}", extract_tag(response_body, "errorDescription")) }));
+        return Err(io::Error::other(if code.is_empty() {
+            format!("UPnP HTTP failure {status}: {response_body}")
+        } else {
+            format!(
+                "UPnP error {code}: {}",
+                extract_tag(response_body, "errorDescription")
+            )
+        }));
     }
-    Ok(response_body.to_owned())
+    Ok(if is_chunked(headers) {
+        decode_chunked_body(response_body)
+    } else {
+        response_body.to_owned()
+    })
 }
 
+#[cfg(test)]
 pub fn didl_lite_with_size(
     title: &str,
     artist: &str,
@@ -120,6 +204,7 @@ pub fn didl_lite_full(
     )
 }
 
+#[cfg(test)]
 pub fn didl_lite(title: &str, artist: &str, stream_url: &str, mime_type: &str) -> String {
     didl_lite_with_size(title, artist, stream_url, mime_type, None)
 }
@@ -145,6 +230,7 @@ pub fn format_ms_to_hms(ms: u64) -> String {
     )
 }
 
+#[cfg(test)]
 pub fn set_av_transport_uri(
     control_url: &str,
     stream_url: &str,
@@ -162,6 +248,7 @@ pub fn set_av_transport_uri(
     )
 }
 
+#[cfg(test)]
 pub fn set_av_transport_uri_with_service(
     control_url: &str,
     service_type: &str,
@@ -181,6 +268,7 @@ pub fn set_av_transport_uri_with_service(
     )
 }
 
+#[cfg(test)]
 pub fn set_av_transport_uri_with_service_and_size(
     control_url: &str,
     service_type: &str,
@@ -231,48 +319,67 @@ pub fn set_av_transport_uri_full(
 }
 
 pub fn set_next_av_transport_uri(
-    control_url: &str, urn: &str, next_uri: &str, next_uri_metadata: &str,
+    control_url: &str,
+    urn: &str,
+    next_uri: &str,
+    next_uri_metadata: &str,
 ) -> io::Result<String> {
     let inner = set_next_av_transport_uri_body(next_uri, next_uri_metadata);
     soap_post(control_url, urn, "SetNextAVTransportURI", &inner)
 }
 
 pub fn set_next_av_transport_uri_body(next_uri: &str, next_uri_metadata: &str) -> String {
-    format!("<InstanceID>0</InstanceID><NextURI>{}</NextURI><NextURIMetaData>{}</NextURIMetaData>",
-        xml_escape(next_uri), xml_escape(next_uri_metadata))
+    format!(
+        "<InstanceID>0</InstanceID><NextURI>{}</NextURI><NextURIMetaData>{}</NextURIMetaData>",
+        xml_escape(next_uri),
+        xml_escape(next_uri_metadata)
+    )
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PositionInfo { pub rel_time_ms: Option<u64>, pub track_uri: Option<String> }
+pub struct PositionInfo {
+    pub rel_time_ms: Option<u64>,
+    pub track_uri: Option<String>,
+}
 
 pub fn parse_position_info(xml: &str) -> PositionInfo {
     let track = extract_tag(xml, "TrackURI");
-    PositionInfo { rel_time_ms: parse_hms_to_ms(&extract_tag(xml, "RelTime")), track_uri: (!track.is_empty()).then_some(track) }
+    PositionInfo {
+        rel_time_ms: parse_hms_to_ms(&extract_tag(xml, "RelTime")),
+        track_uri: (!track.is_empty()).then_some(track),
+    }
 }
 
-pub fn get_position_info_with_service(control_url: &str, service_type: &str) -> io::Result<PositionInfo> {
+pub fn get_position_info_with_service(
+    control_url: &str,
+    service_type: &str,
+) -> io::Result<PositionInfo> {
     let response = transport_action_with_service(control_url, service_type, "GetPositionInfo", "")?;
     Ok(parse_position_info(&response))
 }
 
+#[cfg(test)]
 pub fn play(control_url: &str) -> io::Result<String> {
     transport_action(control_url, "Play", "<Speed>1</Speed>")
 }
 pub fn play_with_service(control_url: &str, service_type: &str) -> io::Result<String> {
     transport_action_with_service(control_url, service_type, "Play", "<Speed>1</Speed>")
 }
+#[cfg(test)]
 pub fn pause(control_url: &str) -> io::Result<String> {
     transport_action(control_url, "Pause", "")
 }
 pub fn pause_with_service(control_url: &str, service_type: &str) -> io::Result<String> {
     transport_action_with_service(control_url, service_type, "Pause", "")
 }
+#[cfg(test)]
 pub fn stop(control_url: &str) -> io::Result<String> {
     transport_action(control_url, "Stop", "")
 }
 pub fn stop_with_service(control_url: &str, service_type: &str) -> io::Result<String> {
     transport_action_with_service(control_url, service_type, "Stop", "")
 }
+#[cfg(test)]
 pub fn seek(control_url: &str, target_ms: u64) -> io::Result<String> {
     seek_with_service(
         control_url,
@@ -296,16 +403,9 @@ pub fn seek_with_service(
     )
 }
 
+#[cfg(test)]
 pub fn get_position_info_ms(control_url: &str) -> io::Result<Option<u64>> {
     let response = transport_action(control_url, "GetPositionInfo", "")?;
-    Ok(parse_hms_to_ms(&extract_tag(&response, "RelTime")))
-}
-
-pub fn get_position_info_ms_with_service(
-    control_url: &str,
-    service_type: &str,
-) -> io::Result<Option<u64>> {
-    let response = transport_action_with_service(control_url, service_type, "GetPositionInfo", "")?;
     Ok(parse_hms_to_ms(&extract_tag(&response, "RelTime")))
 }
 
@@ -350,6 +450,7 @@ pub fn parse_protocol_sinks(xml: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 pub fn transport_action(control_url: &str, action: &str, extra_xml: &str) -> io::Result<String> {
     transport_action_with_service(
         control_url,
@@ -372,6 +473,33 @@ pub fn transport_action_with_service(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negotiates_mime_aliases_exact_matches_and_fallbacks() {
+        assert_eq!(
+            negotiate_mime_type("audio/wav", &["audio/x-wav".into()]),
+            "audio/x-wav"
+        );
+        assert_eq!(
+            negotiate_mime_type("audio/flac", &["audio/x-flac".into()]),
+            "audio/x-flac"
+        );
+        assert_eq!(
+            negotiate_mime_type("AUDIO/FLAC", &["audio/flac".into()]),
+            "audio/flac"
+        );
+        assert_eq!(
+            negotiate_mime_type("audio/ogg", &["audio/flac".into()]),
+            "audio/ogg"
+        );
+    }
+
+    #[test]
+    fn decodes_chunked_xml_across_tag_boundaries() {
+        let raw = "8\r\n<root><t\r\n12\r\nag>ok</tag></root>\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(&raw), "<root><tag>ok</tag></root>");
+        assert_eq!(extract_tag(&decode_chunked_body(&raw), "tag"), "ok");
+    }
     use std::io::BufRead;
     use std::net::TcpListener;
     use std::thread;
@@ -382,12 +510,17 @@ mod tests {
         assert!(set.contains("<InstanceID>0</InstanceID>"));
         assert!(set.contains("<NextURI>http://host/a?x=1&amp;y=2</NextURI>"));
         assert!(set.contains("&lt;DIDL&gt;&lt;x/&gt;&lt;/DIDL&gt;"));
-        assert!(set_next_av_transport_uri_body("", "").contains("<NextURI></NextURI><NextURIMetaData></NextURIMetaData>"));
+        assert!(
+            set_next_av_transport_uri_body("", "")
+                .contains("<NextURI></NextURI><NextURIMetaData></NextURIMetaData>")
+        );
     }
 
     #[test]
     fn parses_position_track_uri_and_unescapes_entities() {
-        let info = parse_position_info("<GetPositionInfoResponse><RelTime>00:00:12</RelTime><TrackURI>http://host/a?x=1&amp;y=2</TrackURI></GetPositionInfoResponse>");
+        let info = parse_position_info(
+            "<GetPositionInfoResponse><RelTime>00:00:12</RelTime><TrackURI>http://host/a?x=1&amp;y=2</TrackURI></GetPositionInfoResponse>",
+        );
         assert_eq!(info.rel_time_ms, Some(12_000));
         assert_eq!(info.track_uri.as_deref(), Some("http://host/a?x=1&y=2"));
     }

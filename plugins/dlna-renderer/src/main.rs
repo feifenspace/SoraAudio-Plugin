@@ -6,9 +6,9 @@ mod stream_server;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::sync::Mutex;
 use std::time::Duration;
 
 fn connect_control_channel() -> io::Result<(Box<dyn Read>, Box<dyn Write + Send>)> {
@@ -40,7 +40,9 @@ fn enumerate_devices_payload(devices: &[ssdp::Device]) -> Value {
     let mapped = devices
         .iter()
         .map(|device| {
-            let capabilities = if device.connection_manager.is_empty() {
+            let capabilities = if !device.sink_mime_types.is_empty() {
+                device.sink_mime_types.clone()
+            } else if device.connection_manager.is_empty() {
                 Vec::new()
             } else {
                 soap::get_protocol_info(
@@ -72,6 +74,33 @@ fn enumerate_devices_payload(devices: &[ssdp::Device]) -> Value {
     json!({ "devices": mapped })
 }
 
+fn update_devices(
+    devices: &mut HashMap<String, ssdp::Device>,
+    missed_scans: &mut HashMap<String, u8>,
+    found: Vec<ssdp::Device>,
+    active: Option<&str>,
+) -> Vec<ssdp::Device> {
+    let mut discovered = std::collections::HashSet::new();
+    for device in found {
+        discovered.insert(device.udn.clone());
+        missed_scans.insert(device.udn.clone(), 0);
+        devices.insert(device.udn.clone(), device);
+    }
+    let known = devices.keys().cloned().collect::<Vec<_>>();
+    for id in known {
+        if discovered.contains(&id) {
+            continue;
+        }
+        let misses = missed_scans.entry(id.clone()).or_default();
+        *misses = misses.saturating_add(1);
+        if *misses >= 3 && active != Some(id.as_str()) {
+            devices.remove(&id);
+            missed_scans.remove(&id);
+        }
+    }
+    devices.values().cloned().collect()
+}
+
 fn write_loop(mut writer: Box<dyn Write + Send>, receiver: mpsc::Receiver<Value>) {
     while let Ok(message) = receiver.recv() {
         if ipc::write_message(&mut writer, &message).is_err() {
@@ -81,7 +110,12 @@ fn write_loop(mut writer: Box<dyn Write + Send>, receiver: mpsc::Receiver<Value>
 }
 
 #[derive(Default)]
-struct PollState { active_url: Option<String>, queued_next_url: Option<String>, queued_next_sample_rate_hz: Option<u32>, sample_rate_hz: u32 }
+struct PollState {
+    active_url: Option<String>,
+    queued_next_url: Option<String>,
+    queued_next_sample_rate_hz: Option<u32>,
+    sample_rate_hz: u32,
+}
 
 fn gapless_uri_matches(track_uri: Option<&str>, queued_next_url: Option<&str>) -> bool {
     matches!((track_uri, queued_next_url), (Some(uri), Some(queued)) if uri == queued)
@@ -111,13 +145,21 @@ fn start_reporter(
                 .unwrap_or_default();
             let transitioned = {
                 let mut state = poll_state.lock().unwrap();
-                if gapless_uri_matches(position.track_uri.as_deref(), state.queued_next_url.as_deref()) {
+                if gapless_uri_matches(
+                    position.track_uri.as_deref(),
+                    state.queued_next_url.as_deref(),
+                ) {
                     let uri = position.track_uri.clone().unwrap();
                     state.active_url = Some(uri.clone());
                     state.queued_next_url = None;
-                    state.sample_rate_hz = state.queued_next_sample_rate_hz.take().unwrap_or(state.sample_rate_hz);
+                    state.sample_rate_hz = state
+                        .queued_next_sample_rate_hz
+                        .take()
+                        .unwrap_or(state.sample_rate_hz);
                     Some((uri, state.sample_rate_hz))
-                } else { None }
+                } else {
+                    None
+                }
             };
             if let Some((uri, _)) = transitioned.as_ref() {
                 observed_playing = true;
@@ -211,6 +253,7 @@ fn run() -> io::Result<()> {
     let mut active_pipe_stop: Option<Arc<AtomicBool>> = None;
     let mut active_reporter_stop: Option<Arc<AtomicBool>> = None;
     let mut devices: HashMap<String, ssdp::Device> = HashMap::new();
+    let mut missed_scans: HashMap<String, u8> = HashMap::new();
     let poll_state = Arc::new(Mutex::new(PollState::default()));
 
     loop {
@@ -238,15 +281,20 @@ fn run() -> io::Result<()> {
         let result = match method {
             "output.enumerate_devices" => {
                 let found = ssdp::discover(Duration::from_secs(2));
-                devices = found
-                    .iter()
-                    .cloned()
-                    .map(|device| (device.udn.clone(), device))
-                    .collect();
-                enumerate_devices_payload(&found)
+                let retained = update_devices(
+                    &mut devices,
+                    &mut missed_scans,
+                    found,
+                    active_device_id.as_deref(),
+                );
+                enumerate_devices_payload(&retained)
             }
             "output.prepare_stream" => {
-                { let mut state = poll_state.lock().unwrap(); state.queued_next_url = None; state.queued_next_sample_rate_hz = None; }
+                {
+                    let mut state = poll_state.lock().unwrap();
+                    state.queued_next_url = None;
+                    state.queued_next_sample_rate_hz = None;
+                }
                 if let Some(previous_device_id) = active_device_id.as_deref() {
                     if let Some(previous_device) = devices.get(previous_device_id) {
                         let _ = soap::stop_with_service(
@@ -287,7 +335,7 @@ fn run() -> io::Result<()> {
                         .get("playback_epoch")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    let mime_type = params
+                    let requested_mime_type = params
                         .get("mime_type")
                         .and_then(Value::as_str)
                         .filter(|value| !value.is_empty())
@@ -299,6 +347,19 @@ fn run() -> io::Result<()> {
                         .unwrap_or(44_100) as u32;
                     let file_size_bytes = params.get("file_size_bytes").and_then(Value::as_u64);
                     if let Some(device) = device {
+                        let supported = if device.sink_mime_types.is_empty()
+                            && !device.connection_manager.is_empty()
+                        {
+                            soap::get_protocol_info(
+                                &device.connection_manager,
+                                &device.connection_manager_service_type,
+                            )
+                            .map(|sinks| soap::extract_sink_mime_types(&sinks))
+                            .unwrap_or_default()
+                        } else {
+                            device.sink_mime_types.clone()
+                        };
+                        let mime_type = soap::negotiate_mime_type(requested_mime_type, &supported);
                         let operation = soap::set_av_transport_uri_full(
                             &device.avtransport,
                             &device.avtransport_service_type,
@@ -306,7 +367,7 @@ fn run() -> io::Result<()> {
                             title,
                             artist,
                             album,
-                            mime_type,
+                            &mime_type,
                             file_size_bytes,
                             duration_ms,
                         )
@@ -319,7 +380,11 @@ fn run() -> io::Result<()> {
                         });
                         match operation {
                             Ok(_) => {
-                                { let mut state = poll_state.lock().unwrap(); state.active_url = Some(source_url.to_owned()); state.sample_rate_hz = sample_rate_hz; }
+                                {
+                                    let mut state = poll_state.lock().unwrap();
+                                    state.active_url = Some(source_url.to_owned());
+                                    state.sample_rate_hz = sample_rate_hz;
+                                }
                                 start_reporter(
                                     sender.clone(),
                                     device.udn.clone(),
@@ -423,7 +488,11 @@ fn run() -> io::Result<()> {
                             server.stop();
                             json!({"accepted": false, "error": error.to_string()})
                         } else {
-                            { let mut state = poll_state.lock().unwrap(); state.active_url = Some(url.clone()); state.sample_rate_hz = spec.sample_rate_hz; }
+                            {
+                                let mut state = poll_state.lock().unwrap();
+                                state.active_url = Some(url.clone());
+                                state.sample_rate_hz = spec.sample_rate_hz;
+                            }
                             start_reporter(
                                 sender.clone(),
                                 device.udn.clone(),
@@ -458,24 +527,73 @@ fn run() -> io::Result<()> {
                 json!({ "volume": 1.0, "fixed_full_scale": true })
             }
             "output.set_next_uri" => {
-                let requested = params.get("device_id").and_then(Value::as_str).or(active_device_id.as_deref());
+                let requested = params
+                    .get("device_id")
+                    .and_then(Value::as_str)
+                    .or(active_device_id.as_deref());
                 let device = requested.and_then(|id| devices.get(id));
-                let source_url = params.get("source_url").and_then(Value::as_str).unwrap_or("");
+                let source_url = params
+                    .get("source_url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 if let Some(device) = device.filter(|device| !device.avtransport.is_empty()) {
-                    let metadata = if source_url.is_empty() { String::new() } else {
-                        let mime = params.get("mime_type").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or("audio/flac");
-                        let mime = if !device.connection_manager.is_empty() {
-                            soap::get_protocol_info(&device.connection_manager, &device.connection_manager_service_type).ok()
-                                .and_then(|sinks| soap::extract_sink_mime_types(&sinks).into_iter().find(|supported| supported.eq_ignore_ascii_case(mime)))
-                                .unwrap_or_else(|| mime.to_owned())
-                        } else { mime.to_owned() };
-                        soap::didl_lite_full(params.get("title").and_then(Value::as_str).unwrap_or(""), params.get("artist").and_then(Value::as_str).unwrap_or(""), params.get("album").and_then(Value::as_str).unwrap_or(""), source_url, &mime, params.get("file_size_bytes").and_then(Value::as_u64), params.get("duration_ms").and_then(Value::as_u64))
+                    let metadata = if source_url.is_empty() {
+                        String::new()
+                    } else {
+                        let mime = params
+                            .get("mime_type")
+                            .and_then(Value::as_str)
+                            .filter(|m| !m.is_empty())
+                            .unwrap_or("audio/flac");
+                        let supported = if device.sink_mime_types.is_empty()
+                            && !device.connection_manager.is_empty()
+                        {
+                            soap::get_protocol_info(
+                                &device.connection_manager,
+                                &device.connection_manager_service_type,
+                            )
+                            .map(|sinks| soap::extract_sink_mime_types(&sinks))
+                            .unwrap_or_default()
+                        } else {
+                            device.sink_mime_types.clone()
+                        };
+                        let mime = soap::negotiate_mime_type(mime, &supported);
+                        soap::didl_lite_full(
+                            params.get("title").and_then(Value::as_str).unwrap_or(""),
+                            params.get("artist").and_then(Value::as_str).unwrap_or(""),
+                            params.get("album").and_then(Value::as_str).unwrap_or(""),
+                            source_url,
+                            &mime,
+                            params.get("file_size_bytes").and_then(Value::as_u64),
+                            params.get("duration_ms").and_then(Value::as_u64),
+                        )
                     };
-                    match soap::set_next_av_transport_uri(&device.avtransport, &device.avtransport_service_type, source_url, &metadata) {
-                        Ok(_) => { let mut state = poll_state.lock().unwrap(); state.queued_next_url = (!source_url.is_empty()).then(|| source_url.to_owned()); state.queued_next_sample_rate_hz = params.get("sample_rate_hz").and_then(Value::as_u64).map(|v| v as u32); json!({"ok":true,"supported":true}) }
-                        Err(error) => { let mut state = poll_state.lock().unwrap(); state.queued_next_url = None; state.queued_next_sample_rate_hz = None; json!({"ok":true,"supported":false,"reason":error.to_string()}) }
+                    match soap::set_next_av_transport_uri(
+                        &device.avtransport,
+                        &device.avtransport_service_type,
+                        source_url,
+                        &metadata,
+                    ) {
+                        Ok(_) => {
+                            let mut state = poll_state.lock().unwrap();
+                            state.queued_next_url =
+                                (!source_url.is_empty()).then(|| source_url.to_owned());
+                            state.queued_next_sample_rate_hz = params
+                                .get("sample_rate_hz")
+                                .and_then(Value::as_u64)
+                                .map(|v| v as u32);
+                            json!({"ok":true,"supported":true})
+                        }
+                        Err(error) => {
+                            let mut state = poll_state.lock().unwrap();
+                            state.queued_next_url = None;
+                            state.queued_next_sample_rate_hz = None;
+                            json!({"ok":true,"supported":false,"reason":error.to_string()})
+                        }
                     }
-                } else { json!({"ok":true,"supported":false,"reason":"no active AVTransport device"}) }
+                } else {
+                    json!({"ok":true,"supported":false,"reason":"no active AVTransport device"})
+                }
             }
             "output.flush" => {
                 if let Some(epoch) = params.get("epoch").and_then(Value::as_u64) {
@@ -509,7 +627,11 @@ fn run() -> io::Result<()> {
                 })
             }
             "output.stop" => {
-                { let mut state = poll_state.lock().unwrap(); state.queued_next_url = None; state.queued_next_sample_rate_hz = None; }
+                {
+                    let mut state = poll_state.lock().unwrap();
+                    state.queued_next_url = None;
+                    state.queued_next_sample_rate_hz = None;
+                }
                 let device_id = params
                     .get("device_id")
                     .and_then(Value::as_str)
@@ -571,9 +693,44 @@ mod tests {
     }
 
     #[test]
+    fn refresh_retains_active_device_and_evicts_inactive_after_three_misses() {
+        let device = |udn: &str| ssdp::Device {
+            udn: udn.into(),
+            avtransport: "http://renderer/av".into(),
+            ..Default::default()
+        };
+        let mut devices = HashMap::new();
+        let mut missed = HashMap::new();
+        update_devices(
+            &mut devices,
+            &mut missed,
+            vec![device("active"), device("stale")],
+            None,
+        );
+        assert_eq!(
+            update_devices(&mut devices, &mut missed, Vec::new(), Some("active")).len(),
+            2
+        );
+        assert_eq!(
+            update_devices(&mut devices, &mut missed, Vec::new(), Some("active")).len(),
+            2
+        );
+        let retained = update_devices(&mut devices, &mut missed, Vec::new(), Some("active"));
+        assert_eq!(retained.len(), 1);
+        assert!(devices.contains_key("active"));
+        assert!(!devices.contains_key("stale"));
+    }
+
+    #[test]
     fn detects_gapless_track_uri_match() {
-        assert!(gapless_uri_matches(Some("http://x/next"), Some("http://x/next")));
-        assert!(!gapless_uri_matches(Some("http://x/current"), Some("http://x/next")));
+        assert!(gapless_uri_matches(
+            Some("http://x/next"),
+            Some("http://x/next")
+        ));
+        assert!(!gapless_uri_matches(
+            Some("http://x/current"),
+            Some("http://x/next")
+        ));
         assert!(!gapless_uri_matches(None, Some("http://x/next")));
     }
 }

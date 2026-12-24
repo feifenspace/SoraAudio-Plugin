@@ -10,6 +10,7 @@ pub const MAX_PIPE_PAYLOAD_BYTES: u32 = 16 * 1024 * 1024;
 pub const MAX_IPC_HEADER_BYTES: usize = 8 * 1024;
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+#[cfg(test)]
 pub const PIPE_FLAG_START: u16 = 1;
 #[allow(dead_code)]
 pub const PIPE_FLAG_END: u16 = 2;
@@ -28,6 +29,7 @@ pub struct PipeFrameHeader {
 }
 
 impl PipeFrameHeader {
+    #[cfg(test)]
     pub fn encode(self) -> [u8; PIPE_HEADER_BYTES] {
         let mut bytes = [0u8; PIPE_HEADER_BYTES];
         bytes[0..4].copy_from_slice(&self.magic.to_le_bytes());
