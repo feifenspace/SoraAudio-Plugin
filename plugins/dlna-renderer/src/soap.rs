@@ -33,6 +33,42 @@ fn connect_host(host_port: &str) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
+/// Checks whether the HTTP endpoint advertised by an SSDP device is reachable.
+pub fn probe_url(url: &str, timeout: Duration) -> bool {
+    let Ok((host, path)) = split_http_url(url) else {
+        return false;
+    };
+    let target = if host.contains(':') {
+        host.to_owned()
+    } else {
+        format!("{host}:80")
+    };
+    let Ok(addresses) = target.to_socket_addrs() else {
+        return false;
+    };
+    for address in addresses {
+        let Ok(mut stream) = TcpStream::connect_timeout(&address, timeout) else {
+            continue;
+        };
+        if stream.set_read_timeout(Some(timeout)).is_err()
+            || stream.set_write_timeout(Some(timeout)).is_err()
+        {
+            continue;
+        }
+        let request = format!("GET /{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        if stream.write_all(request.as_bytes()).is_err() {
+            continue;
+        }
+        if let Ok((headers, _)) = read_http_response(&mut stream) {
+            let status = headers.lines().next().unwrap_or("");
+            if status.split_whitespace().nth(1) == Some("200") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn content_length(headers: &str) -> Option<usize> {
     headers.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
@@ -83,9 +119,7 @@ fn read_http_response(stream: &mut TcpStream) -> io::Result<(String, String)> {
     }
 
     if is_chunked(&headers) {
-        while !body.starts_with(b"0\r\n\r\n")
-            && !body.windows(7).any(|w| w == b"\r\n0\r\n\r\n")
-        {
+        while !body.starts_with(b"0\r\n\r\n") && !body.windows(7).any(|w| w == b"\r\n0\r\n\r\n") {
             let n = stream.read(&mut chunk)?;
             if n == 0 {
                 break;

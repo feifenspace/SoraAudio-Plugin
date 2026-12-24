@@ -74,11 +74,12 @@ fn enumerate_devices_payload(devices: &[ssdp::Device]) -> Value {
     json!({ "devices": mapped })
 }
 
-fn update_devices(
+fn refresh_devices(
     devices: &mut HashMap<String, ssdp::Device>,
     missed_scans: &mut HashMap<String, u8>,
     found: Vec<ssdp::Device>,
     active: Option<&str>,
+    probe: impl Fn(&ssdp::Device) -> bool,
 ) -> Vec<ssdp::Device> {
     let mut discovered = std::collections::HashSet::new();
     for device in found {
@@ -91,9 +92,16 @@ fn update_devices(
         if discovered.contains(&id) {
             continue;
         }
-        let misses = missed_scans.entry(id.clone()).or_default();
-        *misses = misses.saturating_add(1);
-        if *misses >= 3 && active != Some(id.as_str()) {
+        let Some(device) = devices.get(&id) else {
+            continue;
+        };
+        if probe(device) {
+            missed_scans.insert(id, 0);
+            continue;
+        }
+        if active == Some(id.as_str()) && missed_scans.get(&id).copied().unwrap_or(0) == 0 {
+            missed_scans.insert(id, 1);
+        } else {
             devices.remove(&id);
             missed_scans.remove(&id);
         }
@@ -281,11 +289,15 @@ fn run() -> io::Result<()> {
         let result = match method {
             "output.enumerate_devices" => {
                 let found = ssdp::discover(Duration::from_secs(2));
-                let retained = update_devices(
+                let retained = refresh_devices(
                     &mut devices,
                     &mut missed_scans,
                     found,
                     active_device_id.as_deref(),
+                    |device| {
+                        !device.location.is_empty()
+                            && soap::probe_url(&device.location, Duration::from_secs(1))
+                    },
                 );
                 enumerate_devices_payload(&retained)
             }
@@ -693,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_retains_active_device_and_evicts_inactive_after_three_misses() {
+    fn refresh_evicts_inactive_device_when_probe_fails() {
         let device = |udn: &str| ssdp::Device {
             udn: udn.into(),
             avtransport: "http://renderer/av".into(),
@@ -701,24 +713,62 @@ mod tests {
         };
         let mut devices = HashMap::new();
         let mut missed = HashMap::new();
-        update_devices(
+        refresh_devices(
             &mut devices,
             &mut missed,
-            vec![device("active"), device("stale")],
+            vec![device("stale")],
             None,
+            |_| true,
         );
-        assert_eq!(
-            update_devices(&mut devices, &mut missed, Vec::new(), Some("active")).len(),
-            2
-        );
-        assert_eq!(
-            update_devices(&mut devices, &mut missed, Vec::new(), Some("active")).len(),
-            2
-        );
-        let retained = update_devices(&mut devices, &mut missed, Vec::new(), Some("active"));
-        assert_eq!(retained.len(), 1);
-        assert!(devices.contains_key("active"));
+        let retained = refresh_devices(&mut devices, &mut missed, Vec::new(), None, |_| false);
+        assert!(retained.is_empty());
         assert!(!devices.contains_key("stale"));
+    }
+
+    #[test]
+    fn refresh_resets_misses_when_probe_succeeds() {
+        let device = ssdp::Device {
+            udn: "online".into(),
+            ..Default::default()
+        };
+        let mut devices = HashMap::from([("online".into(), device)]);
+        let mut missed = HashMap::from([("online".into(), 2)]);
+        let retained = refresh_devices(&mut devices, &mut missed, Vec::new(), None, |_| true);
+        assert_eq!(retained.len(), 1);
+        assert_eq!(missed.get("online"), Some(&0));
+    }
+
+    #[test]
+    fn refresh_gives_active_device_one_failed_probe_grace_cycle() {
+        let device = ssdp::Device {
+            udn: "active".into(),
+            ..Default::default()
+        };
+        let mut devices = HashMap::from([("active".into(), device)]);
+        let mut missed = HashMap::from([("active".into(), 0)]);
+        assert_eq!(
+            refresh_devices(
+                &mut devices,
+                &mut missed,
+                Vec::new(),
+                Some("active"),
+                |_| false
+            )
+            .len(),
+            1
+        );
+        assert_eq!(missed.get("active"), Some(&1));
+        assert!(
+            refresh_devices(
+                &mut devices,
+                &mut missed,
+                Vec::new(),
+                Some("active"),
+                |_| false
+            )
+            .is_empty()
+        );
+        assert!(!devices.contains_key("active"));
     }
 
     #[test]
