@@ -18,7 +18,9 @@ pub fn fetch(
     }
 }
 pub fn client(timeout: u64) -> ureq::Agent {
+    let total = timeout.min(3500);
     ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_millis(timeout.min(4000)))
+        .timeout_connect(std::time::Duration::from_millis(total.min(2000)))
+        .timeout(std::time::Duration::from_millis(total))
         .build()
 }

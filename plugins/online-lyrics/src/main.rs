@@ -8,6 +8,16 @@ use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use types::{LyricsSearchRequest, LyricsSearchResult};
 
+fn sort_manual_candidates(candidates: &mut [types::LyricsCandidate]) {
+    candidates.sort_by_key(|candidate| {
+        (
+            !candidate.synced,
+            !candidate.lines.iter().any(|line| line.words.is_some()),
+            !candidate.has_translation,
+        )
+    });
+}
+
 #[derive(Clone)]
 struct Config {
     sources: Vec<String>,
@@ -55,29 +65,73 @@ fn config(v: &Value) -> Config {
     c
 }
 fn search(r: &LyricsSearchRequest, c: &Config) -> LyricsSearchResult {
-    if let Some(v) = cache::get(r) {
-        return LyricsSearchResult { items: v };
+    let manual = r.track_id.starts_with("manual:");
+    if !manual {
+        if let Some(v) = cache::get(r) {
+            return LyricsSearchResult { items: v };
+        }
     }
-    let mut got = Vec::new();
-    for source in &c.sources {
-        if let Ok(Some(mut v)) = providers::fetch(source, r, c.timeout_ms, c.amll_mirror.as_deref())
-        {
-            if c.inline_translation {
-                for line in &mut v.lines {
-                    if let Some(t) = line.translation.take() {
-                        line.text.push('\n');
-                        line.text.push_str(&t)
-                    }
+    let mut got = if manual {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let total = c.sources.len();
+        for source in &c.sources {
+            let tx = tx.clone();
+            let source = source.clone();
+            let req = r.clone();
+            let timeout_ms = c.timeout_ms.min(3000);
+            let mirror = c.amll_mirror.clone();
+            std::thread::spawn(move || {
+                let res = providers::fetch(&source, &req, timeout_ms, mirror.as_deref())
+                    .ok()
+                    .flatten();
+                let _ = tx.send(res);
+            });
+        }
+        drop(tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(4500);
+        let mut results = Vec::new();
+        for _ in 0..total {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(Some(candidate)) => results.push(candidate),
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+        results
+    } else {
+        let mut candidates = Vec::new();
+        for source in &c.sources {
+            if let Ok(Some(candidate)) =
+                providers::fetch(source, r, c.timeout_ms, c.amll_mirror.as_deref())
+            {
+                candidates.push(candidate);
+                if candidates.iter().any(|candidate| candidate.synced) {
+                    break;
                 }
             }
-            got.push(v);
-            if got.iter().any(|x| x.synced) {
-                break;
+        }
+        candidates
+    };
+    for candidate in &mut got {
+        if c.inline_translation {
+            for line in &mut candidate.lines {
+                if let Some(translation) = line.translation.take() {
+                    line.text.push('\n');
+                    line.text.push_str(&translation);
+                }
             }
         }
     }
-    got.sort_by_key(|v| !v.synced);
-    if !got.is_empty() {
+    if manual {
+        sort_manual_candidates(&mut got);
+    } else {
+        got.sort_by_key(|candidate| !candidate.synced);
+    }
+    if !manual && !got.is_empty() {
         cache::put(r, got.clone());
     }
     LyricsSearchResult { items: got }
@@ -162,5 +216,36 @@ mod tests {
         .unwrap();
         assert_eq!(out["id"], 8);
         assert!(out["result"]["items"].is_array());
+    }
+
+    #[test]
+    fn manual_search_bypasses_cache_and_sorts_quality() {
+        use types::{LyricsCandidate, LyricsV1Line};
+        let req = LyricsSearchRequest {
+            track_id: "manual:渡口".into(), title: "渡口".into(), artists: vec![], album: None,
+            duration_ms: None, isrc: None, preferred_languages: vec![],
+        };
+        let cached = LyricsCandidate {
+            lyric_id: "cached:old".into(), format: "lrc".into(), synced: false,
+            language: None, has_translation: false, source_name: "cached".into(),
+            attribution: None, license_note: None, lines: vec![],
+        };
+        cache::put(&req, vec![cached]);
+        let result = search(&req, &Config { sources: vec![], ..Config::default() });
+        assert!(result.items.is_empty(), "manual search must ignore cached results");
+
+        let line = |words: bool, translation: Option<&str>| LyricsV1Line {
+            start_ms: Some(0), end_ms: Some(1000), text: "line".into(),
+            translation: translation.map(str::to_owned),
+            words: words.then(|| json!([{"start_ms":0,"end_ms":500,"text":"line"}])),
+        };
+        let mut candidates = vec![
+            LyricsCandidate { lyric_id:"plain".into(),format:"plain".into(),synced:false,language:None,has_translation:false,source_name:"x".into(),attribution:None,license_note:None,lines:vec![line(false,None)] },
+            LyricsCandidate { lyric_id:"translated".into(),format:"lrc".into(),synced:true,language:None,has_translation:true,source_name:"x".into(),attribution:None,license_note:None,lines:vec![line(false,Some("translation"))] },
+            LyricsCandidate { lyric_id:"worded".into(),format:"yrc".into(),synced:true,language:None,has_translation:false,source_name:"x".into(),attribution:None,license_note:None,lines:vec![line(true,None)] },
+            LyricsCandidate { lyric_id:"best".into(),format:"yrc".into(),synced:true,language:None,has_translation:true,source_name:"x".into(),attribution:None,license_note:None,lines:vec![line(true,Some("translation"))] },
+        ];
+        sort_manual_candidates(&mut candidates);
+        assert_eq!(candidates.iter().map(|candidate| candidate.lyric_id.as_str()).collect::<Vec<_>>(), vec!["best", "worded", "translated", "plain"]);
     }
 }
