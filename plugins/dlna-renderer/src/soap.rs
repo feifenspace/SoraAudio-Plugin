@@ -33,6 +33,73 @@ fn connect_host(host_port: &str) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
+fn content_length(headers: &str) -> Option<usize> {
+    headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            value.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    })
+}
+
+fn read_http_response(stream: &mut TcpStream) -> io::Result<(String, String)> {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw.len() > 64 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response headers exceed 64 KiB",
+            ));
+        }
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "EOF before HTTP headers completed",
+            ));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    };
+
+    let headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let mut body = raw[header_end + 4..].to_vec();
+
+    if let Some(expected) = content_length(&headers) {
+        while body.len() < expected {
+            let n = stream.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(expected);
+        return Ok((headers, String::from_utf8_lossy(&body).into_owned()));
+    }
+
+    if is_chunked(&headers) {
+        while !body.starts_with(b"0\r\n\r\n")
+            && !body.windows(7).any(|w| w == b"\r\n0\r\n\r\n")
+        {
+            let n = stream.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        let decoded = decode_chunked_body(&String::from_utf8_lossy(&body));
+        return Ok((headers, decoded));
+    }
+
+    let _ = stream.read_to_end(&mut body);
+    Ok((headers, String::from_utf8_lossy(&body).into_owned()))
+}
+
 pub fn http_get(url: &str) -> io::Result<String> {
     let (host, path) = split_http_url(url)?;
     let mut stream = connect_host(host)?;
@@ -40,14 +107,8 @@ pub fn http_get(url: &str) -> io::Result<String> {
         stream,
         "GET /{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
     )?;
-    let mut response = String::new();
-    stream.read_to_string(&mut response)?;
-    let (headers, body) = response.split_once("\r\n\r\n").unwrap_or(("", ""));
-    Ok(if is_chunked(headers) {
-        decode_chunked_body(body)
-    } else {
-        body.to_owned()
-    })
+    let (_headers, body) = read_http_response(&mut stream)?;
+    Ok(body)
 }
 
 fn is_chunked(headers: &str) -> bool {
@@ -133,26 +194,20 @@ pub fn soap_post(
         "POST /{path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nSOAPACTION: \"{service}#{action}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )?;
-    let mut response = String::new();
-    stream.read_to_string(&mut response)?;
-    let (headers, response_body) = response.split_once("\r\n\r\n").unwrap_or(("", ""));
+    let (headers, response_body) = read_http_response(&mut stream)?;
     let status = headers.lines().next().unwrap_or("");
-    if !status.contains(" 200 ") && !status.contains(" 201 ") {
-        let code = extract_tag(response_body, "errorCode");
+    if !status.contains(" 200") && !status.contains(" 201") {
+        let code = extract_tag(&response_body, "errorCode");
         return Err(io::Error::other(if code.is_empty() {
             format!("UPnP HTTP failure {status}: {response_body}")
         } else {
             format!(
                 "UPnP error {code}: {}",
-                extract_tag(response_body, "errorDescription")
+                extract_tag(&response_body, "errorDescription")
             )
         }));
     }
-    Ok(if is_chunked(headers) {
-        decode_chunked_body(response_body)
-    } else {
-        response_body.to_owned()
-    })
+    Ok(response_body)
 }
 
 #[cfg(test)]
@@ -499,6 +554,38 @@ mod tests {
         let raw = "8\r\n<root><t\r\n12\r\nag>ok</tag></root>\r\n0\r\n\r\n";
         assert_eq!(decode_chunked_body(&raw), "<root><tag>ok</tag></root>");
         assert_eq!(extract_tag(&decode_chunked_body(&raw), "tag"), "ok");
+    }
+
+    #[test]
+    fn soap_post_returns_immediately_on_keep_alive_content_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 2048];
+            let _ = stream.read(&mut req);
+            let body = "<CurrentTransportState>PLAYING</CurrentTransportState>";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let _ = stream.flush();
+            // Simulate HQPlayer keeping the TCP socket open after Content-Length
+            thread::sleep(Duration::from_secs(5));
+        });
+        let started = std::time::Instant::now();
+        let body = soap_post(
+            &format!("http://{addr}/control/av-transport"),
+            "urn:schemas-upnp-org:service:AVTransport:3",
+            "GetTransportInfo",
+            "<InstanceID>0</InstanceID>",
+        )
+        .unwrap();
+        assert_eq!(extract_tag(&body, "CurrentTransportState"), "PLAYING");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(server);
     }
     use std::io::BufRead;
     use std::net::TcpListener;
