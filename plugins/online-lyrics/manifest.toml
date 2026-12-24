@@ -17,4 +17,4 @@ entrypoint = "soraaudio-online-lyrics"
 roles = ["lyrics"]
 default_priority = 50
 [permissions]
-capabilities = ["network:outbound", "metadata:enrich"]
+capabilities = ["lyrics:provide", "network:outbound"]
