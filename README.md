@@ -9,7 +9,7 @@ Community plugins for SoraAudio. Plugins run out of process through the document
 - `dist/` receives generated archives and checksum files. It is ignored by Git.
 - `LICENSE-MIT` and `LICENSE-APACHE` contain the repository's dual license.
 
-Current plugin: `plugins/dlna-renderer`, ID `org.soraaudio.dlna-renderer`. It bridges SoraAudio playback to UPnP/DLNA MediaRenderer devices.
+Current plugins: `plugins/dlna-renderer` (ID `org.soraaudio.dlna-renderer`), which bridges SoraAudio playback to UPnP/DLNA MediaRenderer devices, and `plugins/online-lyrics` (ID `org.soraaudio.online-lyrics`), a standalone multi-source online lyrics provider.
 
 ## Build and package
 
@@ -18,6 +18,7 @@ Install Rust/Cargo, then run from the repository root. The script uses Python 3.
 ```sh
 ./scripts/package-plugin.sh             # defaults to dlna-renderer
 ./scripts/package-plugin.sh dlna-renderer
+./scripts/package-plugin.sh online-lyrics
 ```
 
 The script reads `plugin.id`, `plugin.version`, and `runtime.entrypoint` from the plugin's `manifest.toml`, runs `cargo build --release`, and puts the manifest and executable in a clean top-level `<plugin-id>/` folder. The output is `dist/<plugin-id>-<version>-linux-<arch>.tar.gz` with a neighboring `.sha256` file. The script prints the archive size, digest, and upload location. Build on the target Linux architecture, since the archive contains a native executable.

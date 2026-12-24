@@ -1,0 +1,20 @@
+schema_version = 1
+[plugin]
+id = "org.soraaudio.online-lyrics"
+name = "SoraAudio Online Lyrics"
+version = "0.1.0"
+api_version = "^1.0"
+description = "Multi-source online synced lyrics provider (NetEase, LRCLIB, QQ Music, AMLL TTML) with smart matching and local cache."
+authors = ["SoraAudio Plugin Contributors"]
+license = "MIT OR Apache-2.0"
+source_url = "https://github.com/feifenspace/SoraAudio-Plugin/tree/main/plugins/online-lyrics"
+privacy_summary = "Sends only track metadata (title, artist, album, duration) to configured online lyrics providers."
+data_sources = ["NetEase Cloud Music", "LRCLIB", "QQ Music", "AMLL TTML DB"]
+[runtime]
+kind = "external_ipc"
+entrypoint = "soraaudio-online-lyrics"
+[provides]
+roles = ["lyrics"]
+default_priority = 50
+[permissions]
+capabilities = ["network:outbound", "metadata:enrich"]
