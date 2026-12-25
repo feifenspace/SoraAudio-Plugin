@@ -1,86 +1,89 @@
 use crate::{
     matcher, parser,
-    types::{LyricsCandidate, LyricsSearchRequest},
+    types::{LyricsCandidate, LyricsSearchRequest, SongCandidate},
 };
-pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCandidate>, String> {
+
+pub fn search_candidates(
+    keyword: &str,
+    duration_ms: Option<u64>,
+    timeout: u64,
+) -> Vec<SongCandidate> {
     let c = super::client(timeout.min(3500));
-    let q = std::iter::once(r.title.as_str())
-        .chain(r.artists.iter().map(String::as_str))
-        .collect::<Vec<_>>()
-        .join(" ");
     let fetch = |with_duration: bool| -> Option<serde_json::Value> {
         let mut req = c
             .get("https://lyrics.kugou.com/search?ver=1&man=yes&client=pc")
-            .query("keyword", &q);
+            .query("keyword", keyword);
         if with_duration {
-            if let Some(d) = r.duration_ms {
+            if let Some(d) = duration_ms {
                 req = req.query("duration", &d.to_string());
             }
         }
         req.call().ok()?.into_json().ok()
     };
     let Some(mut v) = fetch(true) else {
-        return Ok(None);
+        return Vec::new();
     };
-    let has_candidates = |v: &serde_json::Value| {
+    let has = |v: &serde_json::Value| {
         v.get("candidates")
             .and_then(|x| x.as_array())
             .or_else(|| v.pointer("/data/info").and_then(|x| x.as_array()))
             .is_some_and(|a| !a.is_empty())
     };
-    if !has_candidates(&v) && r.duration_ms.is_some() {
-        if let Some(retried) = fetch(false) {
-            v = retried;
+    if !has(&v) && duration_ms.is_some() {
+        if let Some(x) = fetch(false) {
+            v = x;
         }
     }
-    let Some(list) = v
-        .get("candidates")
+    v.get("candidates")
         .and_then(|x| x.as_array())
         .or_else(|| v.pointer("/data/info").and_then(|x| x.as_array()))
-    else {
-        return Ok(None);
-    };
-    let mut best: Option<(String, String)> = None;
-    let mut score = 0.35;
-    for x in list {
-        let Some(id) = x
-            .get("id")
-            .and_then(|v| {
+        .into_iter()
+        .flatten()
+        .filter_map(|x| {
+            let id = x.get("id").and_then(|v| {
                 v.as_str()
                     .map(str::to_owned)
                     .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })?;
+            let accesskey = x.get("accesskey")?.as_str()?.to_owned();
+            let duration = x
+                .get("duration")
+                .and_then(|x| x.as_u64())
+                .map(|d| if d < 10_000 { d * 1000 } else { d });
+            Some(SongCandidate {
+                platform: "kugou".into(),
+                id,
+                mid: None,
+                accesskey: Some(accesskey),
+                title: x
+                    .get("song")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                artists: vec![
+                    x.get("singer")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                ],
+                album: None,
+                duration_ms: duration,
             })
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let Some(accesskey) = x
-            .get("accesskey")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let title = x.get("song").and_then(|x| x.as_str()).unwrap_or("");
-        let singers = x.get("singer").and_then(|x| x.as_str()).unwrap_or("");
-        let artists = vec![singers.to_owned()];
-        let dur = x
-            .get("duration")
-            .and_then(|x| x.as_u64())
-            .map(|d| if d < 10_000 { d * 1000 } else { d });
-        let sc = matcher::score(r, title, &artists, None, dur);
-        if sc > score {
-            score = sc;
-            best = Some((id, accesskey.to_owned()));
-        }
-    }
-    let Some((id, key)) = best else {
-        return Ok(None);
-    };
-    let Ok(resp) = c
+        })
+        .take(10)
+        .collect()
+}
+
+pub fn fetch_by_id(
+    id: &str,
+    accesskey: &str,
+    r: &LyricsSearchRequest,
+    timeout: u64,
+) -> Result<Option<LyricsCandidate>, String> {
+    let Ok(resp) = super::client(timeout.min(3500))
         .get("https://lyrics.kugou.com/download?ver=1&client=pc&fmt=krc&charset=utf8")
-        .query("id", &id)
-        .query("accesskey", &key)
+        .query("id", id)
+        .query("accesskey", accesskey)
         .call()
     else {
         return Ok(None);
@@ -123,9 +126,30 @@ pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCand
         matcher::parse_candidate(r, "kugou", "lrc", &text)
     };
     if let Some(x) = cand.as_mut() {
-        x.attribution = Some("Kugou Music".into())
+        x.lyric_id = format!("kugou:{id}");
+        x.attribution = Some("Kugou Music".into());
     }
     Ok(cand)
+}
+
+pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCandidate>, String> {
+    let q = std::iter::once(r.title.as_str())
+        .chain(r.artists.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut best = None;
+    let mut score = 0.35;
+    for x in search_candidates(&q, r.duration_ms, timeout) {
+        let sc = matcher::score(r, &x.title, &x.artists, x.album.as_deref(), x.duration_ms);
+        if sc > score {
+            score = sc;
+            best = Some(x);
+        }
+    }
+    match best {
+        Some(x) => fetch_by_id(&x.id, x.accesskey.as_deref().unwrap_or(""), r, timeout),
+        None => Ok(None),
+    }
 }
 fn decode(s: &str) -> Result<Vec<u8>, ()> {
     let mut o = Vec::new();

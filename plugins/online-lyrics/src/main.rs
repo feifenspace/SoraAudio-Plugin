@@ -7,7 +7,9 @@ mod qrc_des;
 mod types;
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
-use types::{LyricsSearchRequest, LyricsSearchResult};
+use types::{
+    CandidatesSearchRequest, FetchCandidateRequest, LyricsSearchRequest, LyricsSearchResult,
+};
 
 fn sort_manual_candidates(candidates: &mut [types::LyricsCandidate]) {
     candidates.sort_by_key(|candidate| {
@@ -177,7 +179,7 @@ fn dispatch(msg: &Value, c: &mut Config) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method")?.as_str()?;
     let params = &msg["params"];
-    match method{"host.ping"=>Some(json!({"jsonrpc":"2.0","method":"plugin.pong"})),"plugin.configure"=>{*c=config(params);id.map(|id|json!({"jsonrpc":"2.0","id":id,"result":{"ok":true}}))},"lyrics.search"=>{let req:LyricsSearchRequest=serde_json::from_value(params.clone()).ok()?;let result=search(&req,c);id.map(|id|json!({"jsonrpc":"2.0","id":id,"result":result}))},_=>id.map(|id|json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}))}
+    match method{"host.ping"=>Some(json!({"jsonrpc":"2.0","method":"plugin.pong"})),"plugin.configure"=>{*c=config(params);id.map(|id|json!({"jsonrpc":"2.0","id":id,"result":{"ok":true}}))},"lyrics.search"=>{let req:LyricsSearchRequest=serde_json::from_value(params.clone()).ok()?;let result=search(&req,c);id.map(|id|json!({"jsonrpc":"2.0","id":id,"result":result}))},"lyrics.search_candidates"=>{let req:CandidatesSearchRequest=serde_json::from_value(params.clone()).ok()?;let items=providers::candidate_search(&req,c.timeout_ms);id.map(|id|json!({"jsonrpc":"2.0","id":id,"result":{"items":items}}))},"lyrics.fetch_candidate"=>{let req:FetchCandidateRequest=serde_json::from_value(params.clone()).ok()?;let mut item=providers::fetch_candidate(&req,c.timeout_ms).ok().flatten();if c.inline_translation{if let Some(candidate)=item.as_mut(){for line in &mut candidate.lines{if let Some(translation)=line.translation.take(){line.text.push('\n');line.text.push_str(&translation);}}}}id.map(|id|json!({"jsonrpc":"2.0","id":id,"result":{"item":item}}))},_=>id.map(|id|json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}))}
 }
 fn run<R: Read, W: Write>(r: &mut R, w: &mut W) -> io::Result<()> {
     let token = std::env::var("SORA_SESSION_TOKEN").unwrap_or_default();
@@ -273,6 +275,23 @@ mod tests {
         .unwrap();
         assert_eq!(out["id"], 8);
         assert!(out["result"]["items"].is_array());
+    }
+
+    #[test]
+    fn lyrics_search_candidates_rpc_roundtrip() {
+        let msg = json!({"jsonrpc":"2.0","id":9,"method":"lyrics.search_candidates","params":{"platform":"unsupported","keyword":"song"}});
+        let out = dispatch(&msg, &mut Config::default()).unwrap();
+        assert_eq!(out["id"], 9);
+        assert!(out["result"]["items"].is_array());
+        assert_eq!(out["result"]["items"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn lyrics_fetch_candidate_rpc_roundtrip() {
+        let msg = json!({"jsonrpc":"2.0","id":10,"method":"lyrics.fetch_candidate","params":{"platform":"unsupported","id":"x"}});
+        let out = dispatch(&msg, &mut Config::default()).unwrap();
+        assert_eq!(out["id"], 10);
+        assert!(out["result"]["item"].is_null());
     }
 
     #[test]
