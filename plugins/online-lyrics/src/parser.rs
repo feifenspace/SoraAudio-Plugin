@@ -618,8 +618,6 @@ pub fn parse_krc(input: &str) -> Vec<LyricsV1Line> {
 }
 
 pub fn decrypt_qrc(hex: &str) -> Result<String, String> {
-    use cipher::{BlockDecrypt, KeyInit, generic_array::GenericArray};
-    use des::TdesEde3;
     let mut b = Vec::new();
     if hex.len() % 2 != 0 {
         return Err("invalid hex".into());
@@ -630,14 +628,7 @@ pub fn decrypt_qrc(hex: &str) -> Result<String, String> {
                 .map_err(|e| e.to_string())?,
         )
     }
-    if b.len() % 8 != 0 {
-        return Err("invalid block size".into());
-    }
-    let key = *b"!@#)(*$%123ZXC!@!@#)(NHL";
-    let c = TdesEde3::new_from_slice(&key).map_err(|e| e.to_string())?;
-    for x in b.chunks_exact_mut(8) {
-        c.decrypt_block(GenericArray::from_mut_slice(x))
-    }
+    crate::qrc_des::decrypt_qrc_ecb(&mut b)?;
     let mut o = Vec::new();
     flate2::read::ZlibDecoder::new(b.as_slice())
         .read_to_end(&mut o)
@@ -665,9 +656,15 @@ pub fn parse_qrc(input: &str) -> Vec<LyricsV1Line> {
         let mut text = String::new();
         let mut words = Vec::new();
         while let Some(open) = cur.find('(') {
-            let word = &cur[..open];
+            let mut word = &cur[..open];
+            let mut rest = &cur[open + 1..];
+            // Handle literal '(' as a word followed immediately by timing, e.g. "((1440,160)"
+            if word.is_empty() && rest.starts_with('(') {
+                word = "(";
+                rest = &rest[1..];
+            }
             text.push_str(word);
-            cur = &cur[open + 1..];
+            cur = rest;
             let Some(close) = cur.find(')') else {
                 text.push('(');
                 text.push_str(cur);

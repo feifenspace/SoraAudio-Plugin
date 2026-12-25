@@ -3,6 +3,7 @@ mod ipc;
 mod matcher;
 mod parser;
 mod providers;
+mod qrc_des;
 mod types;
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};

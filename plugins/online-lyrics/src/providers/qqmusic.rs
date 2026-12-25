@@ -122,7 +122,10 @@ pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCand
                         for (key, romaji) in [("contentts", false), ("contentroma", true)] {
                             if let Some(enc) = cdata_field(&body, key) {
                                 if let Ok(t) = crate::parser::decrypt_qrc(&enc) {
-                                    let lines = crate::parser::parse_qrc(&t);
+                                    let mut lines = crate::parser::parse_qrc(&t);
+                                    if lines.is_empty() {
+                                        lines = crate::parser::parse_lrc(&t, 0);
+                                    }
                                     if romaji {
                                         crate::parser::merge_romaji(&mut cand.lines, &lines);
                                     } else {
