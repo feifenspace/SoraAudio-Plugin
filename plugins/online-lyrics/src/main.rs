@@ -12,10 +12,18 @@ fn sort_manual_candidates(candidates: &mut [types::LyricsCandidate]) {
     candidates.sort_by_key(|candidate| {
         (
             !candidate.synced,
-            !candidate.lines.iter().any(|line| line.words.is_some()),
+            !has_words(candidate),
             !candidate.has_translation,
         )
     });
+}
+fn has_words(candidate: &types::LyricsCandidate) -> bool {
+    !candidate.lines.is_empty()
+        && candidate.lines.iter().any(|line| {
+            line.words
+                .as_ref()
+                .is_some_and(|w| !w.as_array().is_some_and(Vec::is_empty))
+        })
 }
 
 #[derive(Clone)]
@@ -106,12 +114,24 @@ fn search(r: &LyricsSearchRequest, c: &Config) -> LyricsSearchResult {
         results
     } else {
         let mut candidates = Vec::new();
+        let preferred = r
+            .preferred_languages
+            .iter()
+            .any(|x| x.starts_with("__pref:"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(4500);
         for source in &sources {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let timeout = c.timeout_ms.min(remaining.as_millis() as u64).max(1);
             if let Ok(Some(candidate)) =
-                providers::fetch(source, r, c.timeout_ms, c.amll_mirror.as_deref())
+                providers::fetch(source, r, timeout, c.amll_mirror.as_deref())
             {
                 candidates.push(candidate);
-                if candidates.iter().any(|candidate| candidate.synced) {
+                if candidates.last().is_some_and(|candidate| {
+                    candidate.synced && (preferred || has_words(candidate))
+                }) {
                     break;
                 }
             }
@@ -128,11 +148,7 @@ fn search(r: &LyricsSearchRequest, c: &Config) -> LyricsSearchResult {
             }
         }
     }
-    if manual {
-        sort_manual_candidates(&mut got);
-    } else {
-        got.sort_by_key(|candidate| !candidate.synced);
-    }
+    sort_manual_candidates(&mut got);
     if !manual && !got.is_empty() {
         cache::put(r, got.clone());
     }
@@ -358,5 +374,33 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["best", "worded", "translated", "plain"]
         );
+    }
+    #[test]
+    fn auto_quality_order_prefers_word_timing_over_plain_lrc() {
+        use types::{LyricsCandidate, LyricsV1Line};
+        let candidate = |source: &str, words: bool| LyricsCandidate {
+            lyric_id: source.into(),
+            format: "lrc".into(),
+            synced: true,
+            language: None,
+            has_translation: false,
+            source_name: source.into(),
+            attribution: None,
+            license_note: None,
+            lines: vec![LyricsV1Line {
+                start_ms: Some(0),
+                end_ms: Some(1000),
+                text: "line".into(),
+                translation: None,
+                romaji: None,
+                is_bg: false,
+                is_duet: false,
+                words: words.then(|| json!([{"start_ms":0,"end_ms":1000,"text":"line"}])),
+            }],
+        };
+        let mut candidates = vec![candidate("plain-lrc", false), candidate("word-qrc", true)];
+        sort_manual_candidates(&mut candidates);
+        assert_eq!(candidates[0].source_name, "word-qrc");
+        assert!(has_words(&candidates[0]));
     }
 }

@@ -8,18 +8,31 @@ pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCand
         .chain(r.artists.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join(" ");
-    let mut req = c
-        .get("https://lyrics.kugou.com/search?ver=1&man=yes&client=pc")
-        .query("keyword", &q);
-    if let Some(d) = r.duration_ms {
-        req = req.query("duration", &d.to_string())
+    let fetch = |with_duration: bool| -> Option<serde_json::Value> {
+        let mut req = c
+            .get("https://lyrics.kugou.com/search?ver=1&man=yes&client=pc")
+            .query("keyword", &q);
+        if with_duration {
+            if let Some(d) = r.duration_ms {
+                req = req.query("duration", &d.to_string());
+            }
+        }
+        req.call().ok()?.into_json().ok()
+    };
+    let Some(mut v) = fetch(true) else {
+        return Ok(None);
+    };
+    let has_candidates = |v: &serde_json::Value| {
+        v.get("candidates")
+            .and_then(|x| x.as_array())
+            .or_else(|| v.pointer("/data/info").and_then(|x| x.as_array()))
+            .is_some_and(|a| !a.is_empty())
+    };
+    if !has_candidates(&v) && r.duration_ms.is_some() {
+        if let Some(retried) = fetch(false) {
+            v = retried;
+        }
     }
-    let Ok(resp) = req.call() else {
-        return Ok(None);
-    };
-    let Ok(v) = resp.into_json::<serde_json::Value>() else {
-        return Ok(None);
-    };
     let Some(list) = v
         .get("candidates")
         .and_then(|x| x.as_array())
@@ -32,18 +45,29 @@ pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCand
     for x in list {
         let Some(id) = x
             .get("id")
-            .and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_i64().map(|n| n.to_string())))
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })
             .filter(|s| !s.is_empty())
         else {
             continue;
         };
-        let Some(accesskey) = x.get("accesskey").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+        let Some(accesskey) = x
+            .get("accesskey")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         let title = x.get("song").and_then(|x| x.as_str()).unwrap_or("");
         let singers = x.get("singer").and_then(|x| x.as_str()).unwrap_or("");
         let artists = vec![singers.to_owned()];
-        let dur = x.get("duration").and_then(|x| x.as_u64()).map(|d| if d < 10_000 { d * 1000 } else { d });
+        let dur = x
+            .get("duration")
+            .and_then(|x| x.as_u64())
+            .map(|d| if d < 10_000 { d * 1000 } else { d });
         let sc = matcher::score(r, title, &artists, None, dur);
         if sc > score {
             score = sc;
