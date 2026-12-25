@@ -18,3 +18,36 @@ roles = ["lyrics"]
 default_priority = 50
 [permissions]
 capabilities = ["lyrics:provide", "network:outbound"]
+
+[[settings_schema]]
+key = "source_preference"
+label = "Source preference"
+kind = "select"
+default = "auto"
+[[settings_schema.options]]
+value = "auto"
+label = "Smart selection"
+[[settings_schema.options]]
+value = "qqmusic"
+label = "Prefer QQ Music (QM)"
+[[settings_schema.options]]
+value = "kugou"
+label = "Prefer Kugou (KG)"
+[[settings_schema.options]]
+value = "netease"
+label = "Prefer NetEase Cloud Music (NCM)"
+[[settings_schema.options]]
+value = "local_only"
+label = "Local lyrics only"
+
+[[settings_schema]]
+key = "prefer_word_timed"
+label = "Prefer word-timed lyrics"
+kind = "boolean"
+default = true
+
+[[settings_schema]]
+key = "enable_cache"
+label = "Enable local lyrics cache"
+kind = "boolean"
+default = true

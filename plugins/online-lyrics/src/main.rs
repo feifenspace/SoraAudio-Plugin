@@ -35,6 +35,9 @@ struct Config {
     inline_translation: bool,
     amll_mirror: Option<String>,
     timeout_ms: u64,
+    source_preference: String,
+    prefer_word_timed: bool,
+    enable_cache: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -49,6 +52,9 @@ impl Default for Config {
             inline_translation: false,
             amll_mirror: None,
             timeout_ms: 4000,
+            source_preference: "auto".into(),
+            prefer_word_timed: true,
+            enable_cache: true,
         }
     }
 }
@@ -74,13 +80,17 @@ fn config(v: &Value) -> Config {
         .and_then(Value::as_u64)
         .unwrap_or(4000)
         .min(4000);
+    c.source_preference = v.get("source_preference").and_then(Value::as_str).unwrap_or("auto").to_owned();
+    c.prefer_word_timed = v.get("prefer_word_timed").and_then(Value::as_bool).unwrap_or(true);
+    c.enable_cache = v.get("enable_cache").and_then(Value::as_bool).unwrap_or(true);
     c
 }
 fn search(r: &LyricsSearchRequest, c: &Config) -> LyricsSearchResult {
-    let sources = preferred_sources(&c.sources, r);
+    if c.source_preference == "local_only" { return LyricsSearchResult { items: Vec::new() }; }
+    let sources = preferred_sources(&c.sources, r, &c.source_preference);
     let manual = r.track_id.starts_with("manual:");
     if !manual {
-        if let Some(v) = cache::get(r) {
+        if c.enable_cache && let Some(v) = cache::get(r) {
             return LyricsSearchResult { items: v };
         }
     }
@@ -133,7 +143,8 @@ fn search(r: &LyricsSearchRequest, c: &Config) -> LyricsSearchResult {
             {
                 candidates.push(candidate);
                 if candidates.last().is_some_and(|candidate| {
-                    candidate.synced && (preferred || has_words(candidate))
+                    candidate.synced
+                        && (preferred || !c.prefer_word_timed || has_words(candidate))
                 }) {
                     break;
                 }
@@ -151,17 +162,18 @@ fn search(r: &LyricsSearchRequest, c: &Config) -> LyricsSearchResult {
             }
         }
     }
-    sort_manual_candidates(&mut got);
-    if !manual && !got.is_empty() {
+    if c.prefer_word_timed { sort_manual_candidates(&mut got); }
+    if c.enable_cache && !manual && !got.is_empty() {
         cache::put(r, got.clone());
     }
     LyricsSearchResult { items: got }
 }
-fn preferred_sources(sources: &[String], r: &LyricsSearchRequest) -> Vec<String> {
+fn preferred_sources(sources: &[String], r: &LyricsSearchRequest, c_pref: &str) -> Vec<String> {
     let preferred = r
         .preferred_languages
         .iter()
-        .find_map(|x| x.strip_prefix("__pref:"));
+        .find_map(|x| x.strip_prefix("__pref:"))
+        .or_else(|| (c_pref != "auto" && c_pref != "local_only").then_some(c_pref));
     let mut out = Vec::new();
     if let Some(p) = preferred {
         if sources.iter().any(|s| s == p) {
@@ -184,7 +196,9 @@ fn dispatch(msg: &Value, c: &mut Config) -> Option<Value> {
 fn run<R: Read, W: Write>(r: &mut R, w: &mut W) -> io::Result<()> {
     let token = std::env::var("SORA_SESSION_TOKEN").unwrap_or_default();
     ipc::write_message(w, &ipc::hello(&token))?;
-    let mut c = Config::default();
+    let _accepted = ipc::read_message(r)?;
+    let ready = ipc::read_message(r)?.unwrap_or(Value::Null);
+    let mut c = config(&ready["params"]["config"]);
     while let Some(msg) = ipc::read_message(r)? {
         if let Some(out) = dispatch(&msg, &mut c) {
             ipc::write_message(w, &out)?;
@@ -250,8 +264,18 @@ mod tests {
                 isrc: None,
                 preferred_languages: vec![p.into()],
             };
-            assert_eq!(preferred_sources(&sources, &r)[0], first);
+            assert_eq!(preferred_sources(&sources, &r, "auto")[0], first);
         }
+    }
+    #[test]
+    fn configured_preference_is_used_without_request_override() {
+        let sources = vec!["netease".into(), "kugou".into()];
+        let r = LyricsSearchRequest { track_id: "x".into(), title: "x".into(), artists: vec![], album: None, duration_ms: None, isrc: None, preferred_languages: vec![] };
+        assert_eq!(preferred_sources(&sources, &r, "kugou")[0], "kugou");
+        let configured = config(&json!({"enable_cache":false,"prefer_word_timed":false,"source_preference":"local_only"}));
+        assert!(!configured.enable_cache);
+        assert!(!configured.prefer_word_timed);
+        assert!(search(&r, &configured).items.is_empty());
     }
     #[test]
     fn lyrics_search_rpc_roundtrip() {

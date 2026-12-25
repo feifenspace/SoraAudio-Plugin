@@ -37,3 +37,33 @@ The DLNA plugin's IPC framing implementation is in [`plugins/dlna-renderer/src/i
 ## License
 
 The repository is dual-licensed under MIT OR Apache-2.0 (see [LICENSE-MIT](./LICENSE-MIT) and [LICENSE-APACHE](./LICENSE-APACHE)), unless a plugin directory states a different license in its manifest.
+
+## Plugin configuration schema (`settings_schema`)
+
+Plugins declare user-facing configuration fields in `manifest.toml` with repeated `[[settings_schema]]` tables. Core renders these fields in the plugin's configuration panel, persists the resulting JSON object through `PUT /api/v1/plugins/{id}/config`, and sends the current object to the plugin over IPC. Omitting `settings_schema` is valid and keeps the legacy JSON editor available.
+
+Each field requires `key`, `label`, and `kind`. Supported kinds are `select`, `boolean`, `number`, and `string`. Optional properties are `description`, `default`, `options`, `min`, `max`, and `step`. A select field should declare `options` as repeated `[[settings_schema.options]]` entries with a string `value` and display `label`. Keep keys stable across releases so existing saved configuration remains usable.
+
+Example:
+
+```toml
+[[settings_schema]]
+key = "quality"
+label = "Preferred quality"
+kind = "select"
+default = "balanced"
+[[settings_schema.options]]
+value = "balanced"
+label = "Balanced"
+[[settings_schema.options]]
+value = "best"
+label = "Best available"
+
+[[settings_schema]]
+key = "enabled"
+label = "Enable feature"
+kind = "boolean"
+default = true
+```
+
+The plugin must validate incoming values and apply its documented defaults when keys are absent. It must also accept updated configuration after a Core-triggered runtime reload.
