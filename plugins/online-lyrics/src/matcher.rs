@@ -185,6 +185,9 @@ pub fn parse_candidate(
                 end_ms: None,
                 text: line.trim().to_owned(),
                 translation: None,
+                romaji: None,
+                is_bg: false,
+                is_duet: false,
                 words: None,
             })
             .collect(),

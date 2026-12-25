@@ -63,6 +63,9 @@ pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCand
         .query("lv", "1")
         .query("tv", "1")
         .query("yv", "1")
+        .query("rv", "1")
+        .query("ytv", "1")
+        .query("yrv", "1")
         .call()
     else {
         return Ok(None);
@@ -97,6 +100,14 @@ pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCand
             let tr = crate::parser::parse_lrc(t, 0);
             crate::parser::merge_translation(&mut cand.lines, &tr, false);
             cand.has_translation = cand.lines.iter().any(|l| l.translation.is_some());
+        }
+        if let Some(t) = v
+            .pointer("/romalrc/lyric")
+            .and_then(|x| x.as_str())
+            .or_else(|| v.pointer("/yromalrc/lyric").and_then(|x| x.as_str()))
+            .filter(|s| !s.trim().is_empty())
+        {
+            crate::parser::merge_romaji(&mut cand.lines, &crate::parser::parse_lrc(t, 0));
         }
     }
     Ok(candidate)

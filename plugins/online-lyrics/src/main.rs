@@ -30,8 +30,9 @@ impl Default for Config {
         Self {
             sources: vec![
                 "netease".into(),
-                "lrclib".into(),
+                "kugou".into(),
                 "qqmusic".into(),
+                "lrclib".into(),
                 "amll".into(),
             ],
             inline_translation: false,
@@ -65,6 +66,7 @@ fn config(v: &Value) -> Config {
     c
 }
 fn search(r: &LyricsSearchRequest, c: &Config) -> LyricsSearchResult {
+    let sources = preferred_sources(&c.sources, r);
     let manual = r.track_id.starts_with("manual:");
     if !manual {
         if let Some(v) = cache::get(r) {
@@ -73,8 +75,8 @@ fn search(r: &LyricsSearchRequest, c: &Config) -> LyricsSearchResult {
     }
     let mut got = if manual {
         let (tx, rx) = std::sync::mpsc::channel();
-        let total = c.sources.len();
-        for source in &c.sources {
+        let total = sources.len();
+        for source in &sources {
             let tx = tx.clone();
             let source = source.clone();
             let req = r.clone();
@@ -104,7 +106,7 @@ fn search(r: &LyricsSearchRequest, c: &Config) -> LyricsSearchResult {
         results
     } else {
         let mut candidates = Vec::new();
-        for source in &c.sources {
+        for source in &sources {
             if let Ok(Some(candidate)) =
                 providers::fetch(source, r, c.timeout_ms, c.amll_mirror.as_deref())
             {
@@ -135,6 +137,24 @@ fn search(r: &LyricsSearchRequest, c: &Config) -> LyricsSearchResult {
         cache::put(r, got.clone());
     }
     LyricsSearchResult { items: got }
+}
+fn preferred_sources(sources: &[String], r: &LyricsSearchRequest) -> Vec<String> {
+    let preferred = r
+        .preferred_languages
+        .iter()
+        .find_map(|x| x.strip_prefix("__pref:"));
+    let mut out = Vec::new();
+    if let Some(p) = preferred {
+        if sources.iter().any(|s| s == p) {
+            out.push(p.to_owned());
+        }
+    }
+    for s in sources {
+        if !out.contains(s) {
+            out.push(s.clone());
+        }
+    }
+    out
 }
 fn dispatch(msg: &Value, c: &mut Config) -> Option<Value> {
     let id = msg.get("id").cloned();
@@ -195,6 +215,26 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
+    fn preference_moves_provider_to_front() {
+        let sources = vec!["netease".into(), "kugou".into(), "qqmusic".into()];
+        for (p, first) in [
+            ("__pref:kugou", "kugou"),
+            ("__pref:qqmusic", "qqmusic"),
+            ("__pref:netease", "netease"),
+        ] {
+            let r = LyricsSearchRequest {
+                track_id: "x".into(),
+                title: "x".into(),
+                artists: vec![],
+                album: None,
+                duration_ms: None,
+                isrc: None,
+                preferred_languages: vec![p.into()],
+            };
+            assert_eq!(preferred_sources(&sources, &r)[0], first);
+        }
+    }
+    #[test]
     fn lyrics_search_rpc_roundtrip() {
         let req = LyricsSearchRequest {
             track_id: "z".into(),
@@ -222,30 +262,101 @@ mod tests {
     fn manual_search_bypasses_cache_and_sorts_quality() {
         use types::{LyricsCandidate, LyricsV1Line};
         let req = LyricsSearchRequest {
-            track_id: "manual:渡口".into(), title: "渡口".into(), artists: vec![], album: None,
-            duration_ms: None, isrc: None, preferred_languages: vec![],
+            track_id: "manual:渡口".into(),
+            title: "渡口".into(),
+            artists: vec![],
+            album: None,
+            duration_ms: None,
+            isrc: None,
+            preferred_languages: vec![],
         };
         let cached = LyricsCandidate {
-            lyric_id: "cached:old".into(), format: "lrc".into(), synced: false,
-            language: None, has_translation: false, source_name: "cached".into(),
-            attribution: None, license_note: None, lines: vec![],
+            lyric_id: "cached:old".into(),
+            format: "lrc".into(),
+            synced: false,
+            language: None,
+            has_translation: false,
+            source_name: "cached".into(),
+            attribution: None,
+            license_note: None,
+            lines: vec![],
         };
         cache::put(&req, vec![cached]);
-        let result = search(&req, &Config { sources: vec![], ..Config::default() });
-        assert!(result.items.is_empty(), "manual search must ignore cached results");
+        let result = search(
+            &req,
+            &Config {
+                sources: vec![],
+                ..Config::default()
+            },
+        );
+        assert!(
+            result.items.is_empty(),
+            "manual search must ignore cached results"
+        );
 
         let line = |words: bool, translation: Option<&str>| LyricsV1Line {
-            start_ms: Some(0), end_ms: Some(1000), text: "line".into(),
+            start_ms: Some(0),
+            end_ms: Some(1000),
+            text: "line".into(),
             translation: translation.map(str::to_owned),
+            romaji: None,
+            is_bg: false,
+            is_duet: false,
             words: words.then(|| json!([{"start_ms":0,"end_ms":500,"text":"line"}])),
         };
         let mut candidates = vec![
-            LyricsCandidate { lyric_id:"plain".into(),format:"plain".into(),synced:false,language:None,has_translation:false,source_name:"x".into(),attribution:None,license_note:None,lines:vec![line(false,None)] },
-            LyricsCandidate { lyric_id:"translated".into(),format:"lrc".into(),synced:true,language:None,has_translation:true,source_name:"x".into(),attribution:None,license_note:None,lines:vec![line(false,Some("translation"))] },
-            LyricsCandidate { lyric_id:"worded".into(),format:"yrc".into(),synced:true,language:None,has_translation:false,source_name:"x".into(),attribution:None,license_note:None,lines:vec![line(true,None)] },
-            LyricsCandidate { lyric_id:"best".into(),format:"yrc".into(),synced:true,language:None,has_translation:true,source_name:"x".into(),attribution:None,license_note:None,lines:vec![line(true,Some("translation"))] },
+            LyricsCandidate {
+                lyric_id: "plain".into(),
+                format: "plain".into(),
+                synced: false,
+                language: None,
+                has_translation: false,
+                source_name: "x".into(),
+                attribution: None,
+                license_note: None,
+                lines: vec![line(false, None)],
+            },
+            LyricsCandidate {
+                lyric_id: "translated".into(),
+                format: "lrc".into(),
+                synced: true,
+                language: None,
+                has_translation: true,
+                source_name: "x".into(),
+                attribution: None,
+                license_note: None,
+                lines: vec![line(false, Some("translation"))],
+            },
+            LyricsCandidate {
+                lyric_id: "worded".into(),
+                format: "yrc".into(),
+                synced: true,
+                language: None,
+                has_translation: false,
+                source_name: "x".into(),
+                attribution: None,
+                license_note: None,
+                lines: vec![line(true, None)],
+            },
+            LyricsCandidate {
+                lyric_id: "best".into(),
+                format: "yrc".into(),
+                synced: true,
+                language: None,
+                has_translation: true,
+                source_name: "x".into(),
+                attribution: None,
+                license_note: None,
+                lines: vec![line(true, Some("translation"))],
+            },
         ];
         sort_manual_candidates(&mut candidates);
-        assert_eq!(candidates.iter().map(|candidate| candidate.lyric_id.as_str()).collect::<Vec<_>>(), vec!["best", "worded", "translated", "plain"]);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.lyric_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["best", "worded", "translated", "plain"]
+        );
     }
 }

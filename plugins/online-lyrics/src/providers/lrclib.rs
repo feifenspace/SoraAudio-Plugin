@@ -25,7 +25,10 @@ pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCand
                 .get("plainLyrics")
                 .and_then(|x| x.as_str())
                 .filter(|s| !s.trim().is_empty());
-            if let Some((s, f)) = synced.map(|s| (s, "lrc")).or_else(|| plain.map(|s| (s, "plain"))) {
+            if let Some((s, f)) = synced
+                .map(|s| (s, "lrc"))
+                .or_else(|| plain.map(|s| (s, "plain")))
+            {
                 let mut cand = matcher::parse_candidate(r, "lrclib", f, s);
                 if let Some(c) = cand.as_mut() {
                     c.attribution = Some("LRCLIB".into());
@@ -40,7 +43,9 @@ pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCand
     if let Some(artist) = r.artists.first().filter(|a| !a.trim().is_empty()) {
         req = req.query("artist_name", artist);
     }
-    let Ok(resp) = req.call() else { return Ok(None) };
+    let Ok(resp) = req.call() else {
+        return Ok(None);
+    };
     let Ok(v) = resp.into_json::<Vec<serde_json::Value>>() else {
         return Ok(None);
     };
@@ -80,7 +85,10 @@ pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCand
         .get("plainLyrics")
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty());
-    let Some((s, f)) = synced.map(|s| (s, "lrc")).or_else(|| plain.map(|s| (s, "plain"))) else {
+    let Some((s, f)) = synced
+        .map(|s| (s, "lrc"))
+        .or_else(|| plain.map(|s| (s, "plain")))
+    else {
         return Ok(None);
     };
     let mut cand = matcher::parse_candidate(r, "lrclib", f, s);

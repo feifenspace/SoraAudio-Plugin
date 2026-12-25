@@ -9,7 +9,7 @@ authors = ["SoraAudio Plugin Contributors"]
 license = "MIT OR Apache-2.0"
 source_url = "https://github.com/feifenspace/SoraAudio-Plugin/tree/main/plugins/online-lyrics"
 privacy_summary = "Sends only track metadata (title, artist, album, duration) to configured online lyrics providers."
-data_sources = ["NetEase Cloud Music", "LRCLIB", "QQ Music", "AMLL TTML DB"]
+data_sources = ["NetEase Cloud Music", "Kugou Music", "LRCLIB", "QQ Music", "AMLL TTML DB"]
 [runtime]
 kind = "external_ipc"
 entrypoint = "soraaudio-online-lyrics"

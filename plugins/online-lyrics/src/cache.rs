@@ -17,7 +17,7 @@ fn cache() -> &'static Mutex<HashMap<String, Entry>> {
 }
 pub fn fingerprint(r: &LyricsSearchRequest) -> String {
     format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}",
         matcher::normalize(&r.title),
         r.artists
             .iter()
@@ -25,7 +25,13 @@ pub fn fingerprint(r: &LyricsSearchRequest) -> String {
             .collect::<Vec<_>>()
             .join(","),
         r.duration_ms.unwrap_or(0),
-        r.isrc.as_deref().unwrap_or("")
+        r.isrc.as_deref().unwrap_or(""),
+        r.preferred_languages
+            .iter()
+            .filter(|s| s.starts_with("__pref:"))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(",")
     )
 }
 pub fn get(r: &LyricsSearchRequest) -> Option<Vec<LyricsCandidate>> {
@@ -70,6 +76,31 @@ mod tests {
         };
         put(&r, vec![]);
         assert_eq!(get(&r), Some(vec![]));
+    }
+    #[test]
+    fn preference_isolated() {
+        let mut a = LyricsSearchRequest {
+            track_id: "p".into(),
+            title: "p".into(),
+            artists: vec![],
+            album: None,
+            duration_ms: None,
+            isrc: None,
+            preferred_languages: vec!["__pref:kugou".into()],
+        };
+        let b = LyricsSearchRequest {
+            preferred_languages: vec!["__pref:qqmusic".into()],
+            ..a.clone()
+        };
+        assert_ne!(fingerprint(&a), fingerprint(&b));
+        a.preferred_languages.push("en".into());
+        assert_eq!(
+            fingerprint(&a),
+            fingerprint(&LyricsSearchRequest {
+                preferred_languages: vec!["__pref:kugou".into()],
+                ..a.clone()
+            })
+        );
     }
     #[test]
     fn evicts_oldest_entry_at_capacity() {

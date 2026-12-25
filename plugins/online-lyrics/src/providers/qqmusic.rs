@@ -27,7 +27,7 @@ pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCand
     let Some(songs) = v.pointer("/data/song/list").and_then(|x| x.as_array()) else {
         return Ok(None);
     };
-    let mut best_mid: Option<&str> = None;
+    let mut best_mid: Option<(&str, Option<i64>)> = None;
     let mut best_score = 0.35;
     for song in songs {
         let Some(mid) = song.get("songmid").and_then(|x| x.as_str()) else {
@@ -49,12 +49,82 @@ pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCand
         let score = matcher::score(r, title, &artists, album, duration);
         if score > best_score {
             best_score = score;
-            best_mid = Some(mid);
+            best_mid = Some((mid, song.get("songid").and_then(|x| x.as_i64())));
         }
     }
-    let Some(mid) = best_mid else {
+    let Some((mid, songid)) = best_mid else {
         return Ok(None);
     };
+    let musicid = songid.map(|id| id.to_string()).unwrap_or_else(|| mid.to_owned());
+    if let Ok(resp) = c
+        .get("https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg")
+        .set("Referer", "https://y.qq.com/")
+        .query("version", "15")
+        .query("miniversion", "82")
+        .query("lrctype", "4")
+        .query("musicid", &musicid)
+        .call()
+    {
+        let mut body = String::new();
+        if resp.into_reader().read_to_string(&mut body).is_ok() {
+            let cleaned = body
+                .trim()
+                .trim_start_matches("MusicJsonCallback(")
+                .trim_end_matches(");");
+            if let Ok(qv) = serde_json::from_str::<serde_json::Value>(cleaned) {
+                if let Some(enc) = qv
+                    .get("lyric")
+                    .and_then(|x| x.as_str())
+                    .filter(|x| !x.is_empty())
+                {
+                    if let Ok(hex) =
+                        decode64(enc).and_then(|x| String::from_utf8(x).map_err(|_| ()))
+                    {
+                        if let Ok(text) = crate::parser::decrypt_qrc(&hex) {
+                            let lines = crate::parser::parse_qrc(&text);
+                            if !lines.is_empty() {
+                                let mut cand = crate::types::LyricsCandidate {
+                                    lyric_id: format!("qqmusic:{mid}"),
+                                    format: "qrc".into(),
+                                    synced: true,
+                                    language: None,
+                                    has_translation: false,
+                                    source_name: "qqmusic".into(),
+                                    attribution: Some("QQ Music".into()),
+                                    license_note: None,
+                                    lines,
+                                };
+                                for (key, romaji) in [("trans", false), ("roma", true)] {
+                                    if let Some(enc) = qv.get(key).and_then(|x| x.as_str()) {
+                                        if let Ok(raw) = decode64(enc) {
+                                            if let Ok(t) = String::from_utf8(raw) {
+                                                let lines = crate::parser::parse_qrc(&t);
+                                                if romaji {
+                                                    crate::parser::merge_romaji(
+                                                        &mut cand.lines,
+                                                        &lines,
+                                                    )
+                                                } else {
+                                                    crate::parser::merge_translation(
+                                                        &mut cand.lines,
+                                                        &lines,
+                                                        false,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                cand.has_translation =
+                                    cand.lines.iter().any(|x| x.translation.is_some());
+                                return Ok(Some(cand));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let Ok(resp) = c
         .get("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg")
         .set("Referer", "https://y.qq.com/")

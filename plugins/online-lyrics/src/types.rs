@@ -23,6 +23,12 @@ pub struct LyricsV1Line {
     pub end_ms: Option<u64>,
     pub text: String,
     pub translation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub romaji: Option<String>,
+    #[serde(default)]
+    pub is_bg: bool,
+    #[serde(default)]
+    pub is_duet: bool,
     pub words: Option<Value>,
 }
 

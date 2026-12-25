@@ -1,4 +1,5 @@
 pub mod amll;
+pub mod kugou;
 pub mod lrclib;
 pub mod netease;
 pub mod qqmusic;
@@ -11,6 +12,7 @@ pub fn fetch(
 ) -> Result<Option<LyricsCandidate>, String> {
     match source {
         "lrclib" => lrclib::search(r, timeout),
+        "kugou" => kugou::search(r, timeout),
         "netease" => netease::search(r, timeout),
         "qqmusic" => qqmusic::search(r, timeout),
         "amll" => amll::search(r, timeout, mirror),
