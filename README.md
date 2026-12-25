@@ -1,50 +1,32 @@
-# SoraAudio-Plugin
+# SoraAudio Plugin 开发指南
 
-Community plugins for SoraAudio. Plugins run out of process through the documented Plugin API v1 boundary; they must not depend on SoraAudio private crates such as `sora-core`, `control-server`, or `plugin-host`.
+本仓库包含可独立构建、安装和维护的社区插件。Core 与插件只通过公开的 Plugin API v1、JSON-RPC IPC 及声明式 manifest 协作；插件不得依赖 `sora-core`、`control-server`、`plugin-host` 等 Core 私有 crate。
 
-## Repository structure
+## 插件总览
 
-- `plugins/<plugin-name>/` contains a plugin's source, `Cargo.toml` (for Rust plugins), and `manifest.toml`.
-- `scripts/package-plugin.sh` builds a Rust plugin and creates a SoraAudio upload archive.
-- `dist/` receives generated archives and checksum files. It is ignored by Git.
-- `LICENSE-MIT` and `LICENSE-APACHE` contain the repository's dual license.
+| 插件 | Plugin ID | 类型与能力 | 入口 |
+| --- | --- | --- | --- |
+| DLNA Renderer | `org.soraaudio.dlna-renderer` | `external_ipc`；UPnP/DLNA MediaRenderer 输出 | [开发说明](plugins/dlna-renderer/README.md) |
+| Online Lyrics | `org.soraaudio.online-lyrics` | `external_ipc`；`lyrics:provide` | [开发说明](plugins/online-lyrics/README.md) |
+| Liquid Glass Theme | `org.soraaudio.theme.liquid-glass` | `static_asset`；CSS-only `http_asset` | [开发说明](plugins/theme-liquid-glass/README.md) |
 
-Current plugins: `plugins/dlna-renderer` (ID `org.soraaudio.dlna-renderer`), which bridges SoraAudio playback to UPnP/DLNA MediaRenderer devices, and `plugins/online-lyrics` (ID `org.soraaudio.online-lyrics`), a standalone multi-source online lyrics provider.
+## Core 与插件边界、安全模型
 
-## Build and package
+Core 持有播放、设置界面、插件安装和 IPC 调度；插件仓库持有各插件实现与发布产物。协议、manifest 与 Core 的呈现逻辑保持通用：Core 不应按某个社区插件 ID 写分支。插件只声明其 `roles`、`permissions.capabilities` 和 `settings_schema`，Core 根据声明进行调度与渲染。
 
-Install Rust/Cargo, then run from the repository root. The script uses Python 3.11+ `tomllib` when available and includes a simple fallback parser:
+`external_ipc` 插件作为独立进程运行，使用 `SORA_IPC_ENDPOINT` 与 `SORA_SESSION_TOKEN`，JSON-RPC 消息以 `Content-Length: N\r\n\r\n` 加 N 字节 UTF-8 JSON 帧传输。只申请完成工作所需的能力。静态主题使用 `runtime.kind = "static_asset"`，无 `entrypoint`、无子进程；主题包仅允许 `manifest.toml`、`manifest.json` 和 CSS。Core 校验归档路径、拒绝链接和特殊文件、拒绝脚本/HTML/SVG 等内容，并只通过受控路由提供 CSS 与 manifest。主题 CSS 不具有脚本执行能力，也不应依赖跨站网络资源。
 
-```sh
-./scripts/package-plugin.sh             # defaults to dlna-renderer
-./scripts/package-plugin.sh dlna-renderer
-./scripts/package-plugin.sh online-lyrics
-```
+闭源商业发行版与此社区仓库的源码边界遵循各自实际许可证。只依赖公开 API 文档，独立编写实现；不要复制未公开 Core 源码、专有资源或第三方作品。记录依赖版本、许可证、来源和必要 NOTICE。
 
-The script reads `plugin.id`, `plugin.version`, and `runtime.entrypoint` from the plugin's `manifest.toml`, runs `cargo build --release`, and puts the manifest and executable in a clean top-level `<plugin-id>/` folder. The output is `dist/<plugin-id>-<version>-linux-<arch>.tar.gz` with a neighboring `.sha256` file. The script prints the archive size, digest, and upload location. Build on the target Linux architecture, since the archive contains a native executable.
+## `manifest.toml` 通用规范
 
-To install, open the SoraAudio Web UI and go to **Settings -> Plugins -> Install / Upgrade**. Upload the generated `.tar.gz` archive and follow the UI prompts to install or upgrade the plugin. Keep the `.sha256` file for integrity checks when distributing the archive separately.
+Rust 插件至少包含 `schema_version = 1`、`[plugin]`（稳定反向域名 `id`、`name`、SemVer `version`、`api_version`、描述、作者和许可证）、`[runtime]`、`[provides]` 与 `[permissions]`。外部进程使用 `kind = "external_ipc"`，并提供匹配 Cargo binary target 的 `entrypoint`。静态 CSS 包使用 `kind = "static_asset"`，省略 `entrypoint`，且声明 `roles = ["http_asset"]`。保持 Plugin ID 稳定，升级时递增版本。
 
-## Author a community plugin
+权限写在 `permissions.capabilities`，角色写在 `provides.roles`。不要把可选依赖、网络访问或数据用途藏在代码里；在 `privacy_summary`、`data_sources` 和 README 中说明实际行为。Core 支持 `select`、`boolean`、`number`、`string` 设置字段。
 
-1. Create `plugins/<plugin-name>/` with source code, build configuration, and a `manifest.toml`. The manifest should include `schema_version`, a `plugin` object with a stable reverse-DNS `id`, `name`, semantic `version`, `api_version`, description, authors, and license, plus a `runtime` object with `kind` and `entrypoint`. For a Rust executable, the entrypoint must exactly match the Cargo binary target name. Add the plugin's roles and requested capabilities in `provides` and `permissions`.
-2. Implement the Plugin API v1 contract. External IPC plugins are launched as separate processes; the host supplies `SORA_IPC_ENDPOINT` and `SORA_SESSION_TOKEN`. Control messages use JSON-RPC 2.0 framed as `Content-Length: N\r\n\r\n` followed by exactly N UTF-8 JSON bytes. Begin with `plugin.hello` and the session token, then implement only the methods and notifications for the role you declare. Audio stream data uses the API's separate Channel B pipe framing; consult the API specification for its binary frame fields and method schemas.
-3. Keep the plugin independent of SoraAudio private implementation crates, request only the permissions it needs, document network and data handling, and include license notices for dependencies and bundled code. Follow the applicable licenses and use clean-room development: rely on public API documentation and independently written code, and do not copy proprietary SoraAudio implementation code or assets.
-4. Build and package it with `./scripts/package-plugin.sh <plugin-name>`, then install the resulting archive through the Web UI as above.
+### `[[settings_schema]]`
 
-The DLNA plugin's IPC framing implementation is in [`plugins/dlna-renderer/src/ipc.rs`](plugins/dlna-renderer/src/ipc.rs). The Plugin API v1 specification and DLNA boundary notes are maintained in the SoraAudio core repository at `docs/architecture/dlna-renderer-plugin-spec.md`.
-
-## License
-
-The repository is dual-licensed under MIT OR Apache-2.0 (see [LICENSE-MIT](./LICENSE-MIT) and [LICENSE-APACHE](./LICENSE-APACHE)), unless a plugin directory states a different license in its manifest.
-
-## Plugin configuration schema (`settings_schema`)
-
-Plugins declare user-facing configuration fields in `manifest.toml` with repeated `[[settings_schema]]` tables. Core renders these fields in the plugin's configuration panel, persists the resulting JSON object through `PUT /api/v1/plugins/{id}/config`, and sends the current object to the plugin over IPC. Omitting `settings_schema` is valid and keeps the legacy JSON editor available.
-
-Each field requires `key`, `label`, and `kind`. Supported kinds are `select`, `boolean`, `number`, and `string`. Optional properties are `description`, `default`, `options`, `min`, `max`, and `step`. A select field should declare `options` as repeated `[[settings_schema.options]]` entries with a string `value` and display `label`. Keep keys stable across releases so existing saved configuration remains usable.
-
-Example:
+每项设置含稳定 `key`、展示 `label` 和 `kind`，可加 `description`、`default`、`min`、`max`、`step`。`select` 使用重复的 `[[settings_schema.options]]` 表，字段为字符串 `value` 和 `label`。示例：
 
 ```toml
 [[settings_schema]]
@@ -66,4 +48,33 @@ kind = "boolean"
 default = true
 ```
 
-The plugin must validate incoming values and apply its documented defaults when keys are absent. It must also accept updated configuration after a Core-triggered runtime reload.
+Core 将配置保存到 `PUT /api/v1/plugins/{id}/config`，并在 IPC `plugin.configure` 中传给进程。插件仍须验证输入、为缺少字段提供合理默认值，并支持重载后的配置。
+
+## 构建、打包、签名和安装
+
+```sh
+./scripts/package-plugin.sh dlna-renderer
+./scripts/package-plugin.sh online-lyrics
+./scripts/package-plugin.sh theme-liquid-glass
+```
+
+Rust 插件在当前平台执行 release 构建，产物命名为 `dist/<plugin_id>-<version>-linux-<arch>.tar.gz`；静态主题输出 `dist/<plugin_id>-<version>-noarch.tar.gz`。每个包旁边都有 SHA-256 `.sha256` 文件。脚本只打入插件 manifest、可执行程序或已审核静态资源，不应把密钥、缓存或构建目录纳入归档。
+
+发布前可用 Minisign 对最终 `.tar.gz` 签名，并将公钥和签名与包一起发布：
+
+```sh
+minisign -S -s minisign.key -m dist/<archive>.tar.gz
+minisign -V -p minisign.pub -m dist/<archive>.tar.gz -x dist/<archive>.tar.gz.minisig
+```
+
+安装时在 SoraAudio Web UI 打开 **Settings → Plugins → Install / Upgrade**，选择归档；有签名时把公钥与 `.minisig` 内容填入签名区域，无签名包需显式勾选允许选项。安装或升级后可在插件列表启用、禁用、配置或卸载。升级应保持 Plugin ID 不变，并测试旧配置兼容。
+
+## 插件开发入口
+
+- [DLNA Renderer：设备发现、流传输、IPC 与时钟反馈](plugins/dlna-renderer/README.md)
+- [Online Lyrics：RPC、歌词模型、解析和新增 provider](plugins/online-lyrics/README.md)
+- [Liquid Glass Theme：CSS 沙箱、Design Tokens 与主题打包](plugins/theme-liquid-glass/README.md)
+
+## 许可
+
+仓库默认采用 MIT OR Apache-2.0 双许可，见 [LICENSE-MIT](LICENSE-MIT) 与 [LICENSE-APACHE](LICENSE-APACHE)。依赖及单个插件若附带额外许可要求，以其声明与 NOTICE 为准。

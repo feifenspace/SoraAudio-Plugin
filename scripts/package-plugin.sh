@@ -5,9 +5,7 @@ usage() {
   cat <<'EOF'
 Usage: ./scripts/package-plugin.sh [plugin_dir_name]
 
-Build and package a plugin from plugins/<plugin_dir_name>. Defaults to
-dlna-renderer. The plugin directory must contain manifest.toml and a Rust
-Cargo.toml project.
+Build and package a Rust or static CSS plugin from plugins/<plugin_dir_name>.
 EOF
 }
 
@@ -34,8 +32,40 @@ if [[ ! -f "$manifest" ]]; then
   exit 1
 fi
 if [[ ! -f "$plugin_dir/Cargo.toml" ]]; then
-  echo "Error: Cargo.toml not found: $plugin_dir/Cargo.toml" >&2
-  exit 1
+  [[ -f "$plugin_dir/manifest.json" ]] || { echo "Error: static plugin requires manifest.json" >&2; exit 1; }
+  mapfile -t static_fields < <(python3 - "$manifest" "$plugin_dir/manifest.json" "$plugin_dir" <<'PYTHON'
+import json, pathlib, sys, tomllib
+manifest_path, json_path, root = map(pathlib.Path, sys.argv[1:])
+with manifest_path.open('rb') as f: m = tomllib.load(f)
+p = m.get('plugin', {}); runtime = m.get('runtime', {}); roles = m.get('provides', {}).get('roles', [])
+j = json.loads(json_path.read_text())
+if runtime.get('kind') != 'static_asset' or runtime.get('entrypoint') is not None or roles != ['http_asset']:
+    raise SystemExit('expected static_asset runtime and http_asset role')
+if j.get('id') != p.get('id') or j.get('schema_version') != 1: raise SystemExit('manifest.json identity mismatch')
+for path in root.rglob('*'):
+    if path.is_symlink(): raise SystemExit('symlinks are forbidden')
+    if path.is_dir(): raise SystemExit('static theme packages must be flat; subdirectories are forbidden')
+    if path.is_file():
+        n = path.name
+        safe_css = n.endswith('.css') and n[0].isascii() and n[0].isalnum() and all(c.isascii() and (c.islower() or c.isdigit() or c in '._-') for c in n[:-4]) and '..' not in n
+        if n not in ('manifest.toml','manifest.json','README.md','LICENSE','LICENSE-MIT','LICENSE-APACHE') and not safe_css: raise SystemExit(f'forbidden file: {path.relative_to(root)}')
+for stage in ('before_components','after_components'):
+    names = j.get('stylesheets',{}).get(stage)
+    if not isinstance(names,list): raise SystemExit(f'missing {stage}')
+    for n in names:
+        if not isinstance(n,str) or '/' in n or '\\' in n or '..' in n or not n.endswith('.css') or not (root/n).is_file(): raise SystemExit(f'unsafe or missing stylesheet: {n!r}')
+print(p['id']); print(p['version'])
+PYTHON
+)
+  plugin_id="${static_fields[0]:-}"; version="${static_fields[1]:-}"
+  [[ -n "$plugin_id" && -n "$version" && "$plugin_id" != *'/'* && "$plugin_id" != *'..'* && "$version" != *'/'* && "$version" != *'..'* ]] || { echo "Error: invalid static plugin metadata" >&2; exit 1; }
+  dist_dir="$repo_root/dist"; stage_root="$(mktemp -d "${TMPDIR:-/tmp}/sora-plugin-package.XXXXXXXX")"; trap 'rm -rf -- "$stage_root"' EXIT
+  mkdir -p "$dist_dir" "$stage_root/$plugin_id"
+  cp -- "$plugin_dir/manifest.toml" "$plugin_dir/manifest.json" "$stage_root/$plugin_id/"
+  find "$plugin_dir" -type f -name '*.css' -exec cp -t "$stage_root/$plugin_id/" -- {} +
+  archive="$dist_dir/$plugin_id-$version-noarch.tar.gz"; tar -C "$stage_root" -czf "$archive" "$plugin_id"
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$archive" > "$archive.sha256"; else shasum -a 256 "$archive" > "$archive.sha256"; fi
+  echo "Archive: $archive"; echo "Checksum: $archive.sha256"; exit 0
 fi
 
 parser_status=42

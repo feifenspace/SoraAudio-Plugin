@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "org.soraaudio.theme.liquid-glass",
+  "name": "SoraAudio Liquid Glass",
+  "version": "1.0.1",
+  "api_version": "1",
+  "preview_color": "#102126",
+  "author": "SoraAudio Plugin Contributors",
+  "license": "MIT OR Apache-2.0",
+  "source_url": "https://github.com/feifenspace/SoraAudio-Plugin/tree/main/plugins/theme-liquid-glass",
+  "description": "Liquid Glass appearance styles for SoraAudio.",
+  "privacy_summary": "CSS-only styling; does not execute scripts or access Core data.",
+  "stylesheets": {
+    "before_components": ["theme.css"],
+    "after_components": ["theme-overrides.css"]
+  }
+}

@@ -1,0 +1,22 @@
+schema_version = 1
+
+[plugin]
+id = "org.soraaudio.theme.liquid-glass"
+name = "SoraAudio Liquid Glass"
+version = "1.0.1"
+api_version = "^1.0"
+description = "Liquid Glass appearance styles for SoraAudio."
+authors = ["SoraAudio Plugin Contributors"]
+license = "MIT OR Apache-2.0"
+source_url = "https://github.com/feifenspace/SoraAudio-Plugin/tree/main/plugins/theme-liquid-glass"
+privacy_summary = "CSS-only styling; does not execute scripts or access Core data."
+
+[runtime]
+kind = "static_asset"
+
+[provides]
+roles = ["http_asset"]
+default_priority = 0
+
+[permissions]
+capabilities = []
