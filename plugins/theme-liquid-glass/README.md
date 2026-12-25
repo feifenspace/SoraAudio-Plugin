@@ -1,6 +1,6 @@
 # CSS 主题插件二次开发指南
 
-Liquid Glass 是纯静态主题模板，不包含 JS、HTML 或可执行文件。Core 只允许主题包提供 `manifest.toml`、`manifest.json` 与 CSS 文件，并通过 `/theme-plugins/registry.json` 和 `/theme-plugins/{theme_id}/{filename}` 在插件启用时托管。上传检查包路径、链接和文件扩展名；HTTP 路由再次校验主题启用状态、文件名与规范路径。CSS 仍应只用于视觉样式：不要用 `url()` 加载远端资源、包含敏感信息或尝试覆盖 Core 的功能状态。
+Liquid Glass 是纯静态主题模板，不包含 JS、HTML 或可执行文件。`org.soraaudio.theme.liquid-glass` 是 SoraAudio 出厂内置默认主题，显示为内置插件，不允许禁用、卸载或覆盖。Core 也通过 `/theme-plugins/registry.json` 和 `/theme-plugins/{theme_id}/{filename}` 托管第三方启用主题。上传检查包路径、链接和文件扩展名；HTTP 路由再次校验主题启用状态、文件名与规范路径。CSS 仍应只用于视觉样式：不要用 `url()` 加载远端资源、包含敏感信息或尝试覆盖 Core 的功能状态。
 
 ## 为什么禁用 JS、HTML 与 SVG
 
@@ -39,7 +39,7 @@ default_priority = 0
 capabilities = []
 ```
 
-此 runtime 不写 `entrypoint`。`manifest.json` 是 Web 主题元数据：`schema_version: 1`、`id` 必须与 TOML Plugin ID 完全一致，`api_version: "1"`，并提供名称、版本、作者/许可证/来源/描述和可选 `preview_color`。`stylesheets.before_components` 与 `stylesheets.after_components` 是 CSS 文件名数组，只能列出包内 CSS 文件名，不能含目录或 `..`。
+此 runtime 不写 `entrypoint`。`manifest.json` 是 Web 主题元数据：`schema_version: 1`、`id` 必须与 TOML Plugin ID 完全一致，`api_version: "1"`，并提供名称、版本、作者/许可证/来源/描述和可选 `preview_color`。`stylesheets.before_components` 与 `stylesheets.after_components` 是 CSS 文件名数组，只能列出包内 CSS 文件名，不能含目录或 `..`。二次开发必须把两个 manifest 中的内置 ID 都改为新的唯一 ID（例如 `com.yourname.theme.my-style`），不能继续使用 `org.soraaudio.theme.liquid-glass`。
 
 ## 样式注入时机
 
@@ -62,11 +62,11 @@ Core 用 `[data-theme="dark"]`、`[data-theme="midnight"]`、`[data-theme="black
 
 ## 从模板创建主题
 
-复制本目录，换成新的稳定 Plugin ID、展示信息、版本与来源 URL；编辑前置 token CSS 和后置组件覆盖。主题资源文件名限小写字母/数字开头，后续使用小写字母、数字、点、下划线或连字符并以 `.css` 结尾。不要加入符号链接、字体、图片、JS、HTML、SVG、压缩包或额外二进制。用本仓库打包器验证 manifest 与文件清单：
+复制本目录，必须先把 TOML 与 JSON manifest 的 `id` 换成新的唯一 Plugin ID（例如 `com.yourname.theme.my-style`），再修改展示信息、版本与来源 URL；编辑前置 token CSS 和后置组件覆盖。不能上传或覆盖内置 ID `org.soraaudio.theme.liquid-glass`。主题资源文件名限小写字母/数字开头，后续使用小写字母、数字、点、下划线或连字符并以 `.css` 结尾。不要加入符号链接、字体、图片、JS、HTML、SVG、压缩包或额外二进制。用本仓库打包器验证 manifest 与文件清单：
 
 ```sh
 ./scripts/package-plugin.sh theme-liquid-glass
 ./scripts/package-plugin.sh my-theme
 ```
 
-静态包生成 `dist/<plugin_id>-<version>-noarch.tar.gz` 与 `.sha256`。在 SoraAudio 的 **Settings → Plugins → Install / Upgrade** 上传，启用后到 Appearance 选择主题；再次上传同 ID 新版本即可升级。可用 Minisign 发布签名，安装时由用户提供公钥和签名。主题禁用或卸载后 Core 会立刻从 registry 移除它并允许前端回退到 Core 默认样式。
+静态包生成 `dist/<plugin_id>-<version>-noarch.tar.gz` 与 `.sha256`。在 SoraAudio 的 **Settings → Plugins → Install / Upgrade** 上传，启用后到 Appearance 选择主题；第三方主题可再次上传同 ID 新版本升级，也可禁用或卸载。用户禁用或卸载正在使用的第三方主题时，界面会自动切回内置 Liquid Glass 默认主题。可用 Minisign 发布签名，安装时由用户提供公钥和签名。
