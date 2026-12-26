@@ -24,6 +24,7 @@ key = "source_preference"
 label = "Source preference"
 kind = "select"
 default = "auto"
+description = "Select one online provider to try first, or use the configured provider order. Local only disables all online requests."
 [[settings_schema.options]]
 value = "auto"
 label = "Smart selection"
@@ -41,13 +42,81 @@ value = "local_only"
 label = "Local lyrics only"
 
 [[settings_schema]]
+key = "source_order"
+label = "Provider order"
+kind = "string"
+default = "netease,qqmusic,kugou,lrclib"
+description = "Comma-separated provider order. Supported names are netease, qqmusic, kugou, and lrclib. Remove a name to disable that provider; an empty value disables all providers."
+
+[[settings_schema]]
+key = "format_order"
+label = "Lyric format order"
+kind = "string"
+default = "ttml,yrc,qrc,krc,lrc"
+description = "Comma-separated preference order for lyric formats. Supported names are ttml, yrc, qrc, krc, and lrc."
+
+[[settings_schema]]
 key = "prefer_word_timed"
 label = "Prefer word-timed lyrics"
 kind = "boolean"
 default = true
+description = "Prefer candidates with real word-level timestamps when format quality is otherwise comparable."
+
+[[settings_schema]]
+key = "enable_online_ttml"
+label = "Enable online TTML enhancement"
+kind = "boolean"
+default = true
+description = "Try the AMLL TTML database for NetEase and QQ Music song IDs, then fall back silently when no TTML is available."
+
+[[settings_schema]]
+key = "amll_db_server"
+label = "AMLL TTML database URL template"
+kind = "string"
+default = "https://api.amll.dev/v1/lyrics/get?{query}"
+description = "URL template for AMLL TTML lookups. {query} expands to the platform-specific ID parameter; {id} and {platform} are also supported. Legacy %s (ID) and %p (ncm-lyrics or qq-lyrics path) placeholders are accepted for mirrors."
+
+[[settings_schema]]
+key = "detect_background_lyrics"
+label = "Detect background vocal lines"
+kind = "boolean"
+default = true
+description = "Mark lines wrapped completely in ASCII or full-width parentheses as background vocals, while retaining source background markers."
+
+[[settings_schema]]
+key = "auto_generate_word_by_word"
+label = "Estimate word-level timing"
+kind = "boolean"
+default = false
+description = "Estimate word timestamps for untimed lyric lines using the line duration, splitting CJK text by character and other text by word."
+
+[[settings_schema]]
+key = "clean_unintentional_overlaps"
+label = "Clean small lyric overlaps"
+kind = "boolean"
+default = true
+description = "Trim short overlaps between adjacent main vocal lines and align nearby main/background line boundaries. Duet and background overlaps are preserved."
+
+[[settings_schema]]
+key = "normalize_spaces"
+label = "Normalize lyric spacing"
+kind = "boolean"
+default = true
+description = "Trim line edges, collapse repeated whitespace, and remove accidental spaces between adjacent CJK characters without joining English words."
 
 [[settings_schema]]
 key = "enable_cache"
 label = "Enable local lyrics cache"
 kind = "boolean"
 default = true
+description = "Cache resolved lyrics in memory. Changes to source, format, TTML, and post-processing settings use a separate cache key."
+
+[[settings_schema]]
+key = "request_timeout_ms"
+label = "Provider request timeout (ms)"
+kind = "number"
+min = 1000
+max = 15000
+step = 500
+default = 4500
+description = "Maximum timeout per provider request, from 1000 to 15000 milliseconds."

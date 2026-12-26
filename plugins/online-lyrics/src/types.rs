@@ -83,6 +83,8 @@ pub struct LyricsCandidate {
     pub attribution: Option<String>,
     pub license_note: Option<String>,
     pub lines: Vec<LyricsV1Line>,
+    #[serde(skip)]
+    pub platform_track_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -60,6 +60,7 @@ pub fn fetch_by_id(
     id: &str,
     r: &LyricsSearchRequest,
     timeout: u64,
+    format_order: &[String],
 ) -> Result<Option<LyricsCandidate>, String> {
     let Ok(resp) = super::client(timeout)
         .get("https://music.163.com/api/song/lyric")
@@ -76,54 +77,76 @@ pub fn fetch_by_id(
     else {
         return Ok(None);
     };
-    let Ok(v) = resp.into_json::<serde_json::Value>() else {
+    let Ok(value) = resp.into_json::<serde_json::Value>() else {
         return Ok(None);
     };
-    let y = v
-        .pointer("/yrc/lyric")
-        .and_then(|x| x.as_str())
-        .filter(|s| !s.trim().is_empty());
-    let l = v
-        .pointer("/lrc/lyric")
-        .and_then(|x| x.as_str())
-        .filter(|s| !s.trim().is_empty());
-    let Some((s, f)) = y.map(|x| (x, "yrc")).or_else(|| l.map(|x| (x, "lrc"))) else {
-        return Ok(None);
-    };
-    let mut candidate = matcher::parse_candidate(r, "netease", f, s);
-    if let Some(cand) = candidate.as_mut() {
-        cand.lyric_id = format!("netease:{id}");
-        cand.attribution = Some("NetEase Cloud Music".into());
-        if let Some(t) = v
-            .pointer("/tlyric/lyric")
-            .and_then(|x| x.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                v.pointer("/ytlrc/lyric")
-                    .and_then(|x| x.as_str())
-                    .filter(|s| !s.trim().is_empty())
-            })
-        {
-            crate::parser::merge_translation(
-                &mut cand.lines,
-                &crate::parser::parse_lrc(t, 0),
-                false,
-            );
-            cand.has_translation = cand.lines.iter().any(|l| l.translation.is_some());
-        }
-        if let Some(t) = v
-            .pointer("/romalrc/lyric")
-            .and_then(|x| x.as_str())
-            .or_else(|| v.pointer("/yromalrc/lyric").and_then(|x| x.as_str()))
-            .filter(|s| !s.trim().is_empty())
-        {
-            crate::parser::merge_romaji(&mut cand.lines, &crate::parser::parse_lrc(t, 0));
+
+    let mut candidates = Vec::new();
+    for (format, path) in [("yrc", "/yrc/lyric"), ("lrc", "/lrc/lyric")] {
+        let Some(text) = value
+            .pointer(path)
+            .and_then(|item| item.as_str())
+            .filter(|text| !text.trim().is_empty())
+        else {
+            continue;
+        };
+        if let Some(mut candidate) = matcher::parse_candidate(r, "netease", format, text) {
+            candidate.lyric_id = format!("netease:{id}");
+            candidate.platform_track_ids = vec![id.to_owned()];
+            candidate.attribution = Some("NetEase Cloud Music".into());
+            if let Some(translation) = value
+                .pointer("/tlyric/lyric")
+                .and_then(|item| item.as_str())
+                .filter(|item| !item.trim().is_empty())
+                .or_else(|| {
+                    value
+                        .pointer("/ytlrc/lyric")
+                        .and_then(|item| item.as_str())
+                        .filter(|item| !item.trim().is_empty())
+                })
+            {
+                crate::parser::merge_translation(
+                    &mut candidate.lines,
+                    &crate::parser::parse_lrc(translation, 0),
+                    false,
+                );
+                candidate.has_translation = candidate
+                    .lines
+                    .iter()
+                    .any(|line| line.translation.is_some());
+            }
+            if let Some(romanized) = value
+                .pointer("/romalrc/lyric")
+                .and_then(|item| item.as_str())
+                .or_else(|| {
+                    value
+                        .pointer("/yromalrc/lyric")
+                        .and_then(|item| item.as_str())
+                })
+                .filter(|item| !item.trim().is_empty())
+            {
+                crate::parser::merge_romaji(
+                    &mut candidate.lines,
+                    &crate::parser::parse_lrc(romanized, 0),
+                );
+            }
+            candidates.push(candidate);
         }
     }
-    Ok(candidate)
+    candidates.sort_by_key(|candidate| {
+        format_order
+            .iter()
+            .position(|format| format == &candidate.format)
+            .unwrap_or(format_order.len())
+    });
+    Ok(candidates.into_iter().next())
 }
 
-pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCandidate>, String> {
+pub fn search(
+    r: &LyricsSearchRequest,
+    timeout: u64,
+    format_order: &[String],
+) -> Result<Option<super::ProviderResult>, String> {
     let q = if let Some(artist) = r.artists.first().filter(|a| !a.trim().is_empty()) {
         format!("{} {}", r.title, artist)
     } else {
@@ -144,8 +167,10 @@ pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCand
             best = Some(candidate);
         }
     }
-    match best {
-        Some(c) => fetch_by_id(&c.id, r, timeout),
-        None => Ok(None),
-    }
+    let Some(song) = best else { return Ok(None) };
+    let lyric = fetch_by_id(&song.id, r, timeout, format_order)?;
+    Ok(Some(super::ProviderResult {
+        candidate: lyric,
+        platform_track_ids: vec![song.id],
+    }))
 }

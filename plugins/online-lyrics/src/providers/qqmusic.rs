@@ -110,9 +110,11 @@ pub fn fetch_by_id(
     mid: Option<&str>,
     r: &LyricsSearchRequest,
     timeout: u64,
+    format_order: &[String],
 ) -> Result<Option<LyricsCandidate>, String> {
     let c = super::client(timeout);
     let mid = mid.unwrap_or(id);
+    let mut candidates = Vec::new();
     if let Ok(resp) = c
         .get("https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg")
         .set("Referer", "https://y.y.qq.com/")
@@ -129,7 +131,7 @@ pub fn fetch_by_id(
                     let lines = crate::parser::parse_qrc(&text);
                     if !lines.is_empty() {
                         let mut cand = LyricsCandidate {
-                            lyric_id: format!("qqmusic:{mid}"),
+                            lyric_id: format!("qqmusic:{id}"),
                             format: "qrc".into(),
                             synced: true,
                             language: None,
@@ -138,6 +140,7 @@ pub fn fetch_by_id(
                             attribution: Some("QQ Music".into()),
                             license_note: None,
                             lines,
+                            platform_track_ids: vec![mid.to_owned(), id.to_owned()],
                         };
                         for (key, roma) in [("contentts", false), ("contentroma", true)] {
                             if let Some(enc) = cdata_field(&body, key) {
@@ -159,66 +162,67 @@ pub fn fetch_by_id(
                             }
                         }
                         cand.has_translation = cand.lines.iter().any(|x| x.translation.is_some());
-                        return Ok(Some(cand));
+                        candidates.push(cand);
                     }
                 }
             }
         }
     }
-    let Ok(resp) = c
+    if let Ok(resp) = c
         .get("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg")
         .set("Referer", "https://y.y.qq.com/")
         .query("songmid", mid)
         .query("format", "json")
         .query("n", "1")
         .call()
-    else {
-        return Ok(None);
-    };
-    let mut body = String::new();
-    if resp.into_reader().read_to_string(&mut body).is_err() {
-        return Ok(None);
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
-        return Ok(None);
-    };
-    let Some(encoded) = v
-        .get("lyric")
-        .and_then(|x| x.as_str())
-        .filter(|s| !s.trim().is_empty())
-    else {
-        return Ok(None);
-    };
-    let Ok(raw) = decode64(encoded) else {
-        return Ok(None);
-    };
-    let Ok(text) = String::from_utf8(raw) else {
-        return Ok(None);
-    };
-    let mut cand = matcher::parse_candidate(r, "qqmusic", "lrc", &text);
-    if let Some(x) = cand.as_mut() {
-        x.lyric_id = format!("qqmusic:{mid}");
-        x.attribution = Some("QQ Music".into());
-        if let Some(e) = v
-            .get("trans")
-            .and_then(|x| x.as_str())
-            .filter(|s| !s.trim().is_empty())
+    {
+        let mut body = String::new();
+        if resp.into_reader().read_to_string(&mut body).is_ok()
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&body)
+            && let Some(encoded) = value
+                .get("lyric")
+                .and_then(|item| item.as_str())
+                .filter(|text| !text.trim().is_empty())
+            && let Ok(raw) = decode64(encoded)
+            && let Ok(text) = String::from_utf8(raw)
+            && let Some(mut candidate) = matcher::parse_candidate(r, "qqmusic", "lrc", &text)
         {
-            if let Ok(bytes) = decode64(e) {
-                if let Ok(t) = String::from_utf8(bytes) {
-                    crate::parser::merge_translation(
-                        &mut x.lines,
-                        &crate::parser::parse_lrc(&t, 0),
-                        false,
-                    );
-                    x.has_translation = x.lines.iter().any(|line| line.translation.is_some());
-                }
+            candidate.lyric_id = format!("qqmusic:{id}");
+            candidate.platform_track_ids = vec![mid.to_owned(), id.to_owned()];
+            candidate.attribution = Some("QQ Music".into());
+            if let Some(encoded_translation) = value
+                .get("trans")
+                .and_then(|item| item.as_str())
+                .filter(|text| !text.trim().is_empty())
+                && let Ok(bytes) = decode64(encoded_translation)
+                && let Ok(translation) = String::from_utf8(bytes)
+            {
+                crate::parser::merge_translation(
+                    &mut candidate.lines,
+                    &crate::parser::parse_lrc(&translation, 0),
+                    false,
+                );
+                candidate.has_translation = candidate
+                    .lines
+                    .iter()
+                    .any(|line| line.translation.is_some());
             }
+            candidates.push(candidate);
         }
     }
-    Ok(cand)
+    candidates.sort_by_key(|candidate| {
+        format_order
+            .iter()
+            .position(|format| format == &candidate.format)
+            .unwrap_or(format_order.len())
+    });
+    Ok(candidates.into_iter().next())
 }
-pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCandidate>, String> {
+pub fn search(
+    r: &LyricsSearchRequest,
+    timeout: u64,
+    format_order: &[String],
+) -> Result<Option<super::ProviderResult>, String> {
     let q = if let Some(a) = r.artists.first().filter(|a| !a.trim().is_empty()) {
         format!("{} {}", r.title, a)
     } else {
@@ -233,10 +237,19 @@ pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCand
             best = Some(x)
         }
     }
-    match best {
-        Some(x) => fetch_by_id(&x.id, x.mid.as_deref(), r, timeout),
-        None => Ok(None),
+    let Some(song) = best else { return Ok(None) };
+    let mut ids = Vec::new();
+    if let Some(mid) = song.mid.as_ref() {
+        ids.push(mid.clone());
     }
+    if !ids.contains(&song.id) {
+        ids.push(song.id.clone());
+    }
+    let lyric = fetch_by_id(&song.id, song.mid.as_deref(), r, timeout, format_order)?;
+    Ok(Some(super::ProviderResult {
+        candidate: lyric,
+        platform_track_ids: ids,
+    }))
 }
 fn decode64(s: &str) -> Result<Vec<u8>, ()> {
     let mut out = Vec::new();

@@ -1,39 +1,84 @@
-# Online Lyrics 插件二次开发指南
+# SoraAudio Online Lyrics
 
-此插件以独立 Rust 进程提供在线歌词检索，声明 `lyrics:provide` 与 `network:outbound`。源码入口为 `src/main.rs`（RPC、配置、聚合）、`src/ipc.rs`（IPC framing）、`src/providers/`（来源适配器）、`src/parser.rs`（格式解析）、`src/types.rs`（统一模型）、`src/matcher.rs`（候选匹配）和 `src/cache.rs`（本地缓存）。
+Online Lyrics is an external Rust plugin that searches NetEase Cloud Music, QQ Music, Kugou, and LRCLIB. It parses LRC, YRC, QRC, KRC, and TTML into the common LyricsCandidate model and returns timestamped lines, translations, romanization, background markers, and word timing when available.
 
-## 能力与 RPC
+The implementation is maintained in this repository. It uses ureq with Rustls for HTTPS and adds no OpenSSL dependency.
 
-Core 通过 JSON-RPC 2.0 调用三个方法：
+## Settings
 
-- `lyrics.search`：对歌曲元数据执行聚合检索并返回最合适的歌词结果。请求/响应结构定义在 `types.rs` 与 IPC handler；包括标题、艺人、专辑、时长等匹配信息，结果可含多语言行与来源信息。
-- `lyrics.search_candidates`：按来源/关键词列出人工可选候选，返回 `items`，每项提供来源标识、远端候选 ID、展示元数据及匹配上下文。
-- `lyrics.fetch_candidate`：按候选的 `platform` 与 `id` 获取指定歌词，返回 `item`（不存在时为 null）。
+SoraAudio reads each settings_schema entry from manifest.toml and renders the controls under **Settings → Plugins → Online Lyrics → Configure**. Settings are applied through plugin.configure; changing a value does not require restarting the plugin.
 
-实现中参数先反序列化为 `LyricsSearchRequest`、`CandidatesSearchRequest`、`FetchCandidateRequest`，非法参数不能导致进程崩溃。IPC 仍使用 `Content-Length` 帧；保持请求 JSON-RPC `id`，错误要可诊断并且避免把远端响应中的秘密内容写入日志。
+| Key | Control | Default | Behavior |
+| --- | --- | --- | --- |
+| source_preference | select | auto | auto uses source_order; qqmusic, kugou, or netease moves that enabled provider first; local_only sends no online requests. |
+| source_order | string | netease,qqmusic,kugou,lrclib | Comma-separated provider request order. Supported names: netease, qqmusic, kugou, lrclib. Removing a name disables it. An empty value disables every provider. |
+| format_order | string | ttml,yrc,qrc,krc,lrc | Comma-separated format preference. Supported names: ttml, yrc, qrc, krc, lrc. Invalid names are ignored; an empty or unusable value restores the default order. |
+| prefer_word_timed | boolean | true | Gives real word timestamps preference. A candidate without word timing is ranked as line-timed LRC for selection. |
+| enable_online_ttml | boolean | true | Tries AMLL TTML DB by matched NetEase or QQ Music song ID. A miss or request error falls back to provider lyrics. |
+| amll_db_server | string | https://api.amll.dev/v1/lyrics/get?{query} | AMLL URL template; see the placeholder reference below. |
+| detect_background_lyrics | boolean | true | Marks a line wrapped entirely in (...) or （...） as background vocals. Existing TTML background markers remain intact. |
+| auto_generate_word_by_word | boolean | false | Estimates word timestamps for rows with line timing but no word array. CJK is split by character; other text is split into words. |
+| clean_unintentional_overlaps | boolean | true | Trims a main vocal row when it overlaps the next main row by at most 750 ms. Nearby background row boundaries are aligned with their main row. Duet and background overlaps are kept. |
+| normalize_spaces | boolean | true | Trims line edges, collapses repeated whitespace, and removes accidental spaces between adjacent CJK characters. English word separators are retained in lines and word fragments. |
+| enable_cache | boolean | true | Enables a bounded in-memory result cache. |
+| request_timeout_ms | number | 4500 | Request timeout in milliseconds. The schema bounds it to 1000–15000 in 500 ms steps. |
 
-## 统一歌词模型与格式
+The AMLL URL template supports:
 
-来源格式是传输格式，插件应尽量转成 Core API 的统一歌词结构。行以毫秒时间戳排序，基础内容由 `start_ms`、`end_ms`、`text` 等字段表示。可选 `translation` 与 `romanization` 保存翻译和罗马音；不要把可分离字段提前拼进主文本，除非启用 inline translation 配置。`words` 可保存逐字时间数组，每个 word 含 `start_ms`、`end_ms`、`text`。`background`/背景行表示和声或背景人声，需保留其自身时间和逐字数据；对唱/说话人字段应保留来源角色标识，不能简单并进主唱行。
+| Placeholder | Expands to |
+| --- | --- |
+| {query} | ncmMusicId=<encoded-id> for NetEase or qqMusicId=<encoded-id> for QQ Music |
+| {id} | Percent-encoded platform song ID |
+| {platform} | netease or qqmusic |
+| %s | Percent-encoded platform song ID, for existing mirror templates |
+| %p | ncm-lyrics or qq-lyrics, for existing mirror path templates |
 
-当前解析器覆盖常见 LRC（行级 `[mm:ss.xx]` 时间，可有 offset/多时间标签）、YRC（逐字起始与时长）、QRC（XML/属性编码及字级计时）、KRC（歌词包解码后的行/字时间与背景行）以及 TTML（XML 时间、嵌套 span、翻译/说话人/背景信息）。不要假设所有来源字段齐全；空翻译、空字数组或无结束时间应映射为 `None`/合理默认，而非伪造时间。解析后检查 UTF-8、时间非负、行顺序和最大内容大小。
+For example, the default URL uses the official API. A community mirror can use an address such as https://mirror.example/%p/%s. Only HTTP and HTTPS URLs are accepted.
 
-## 配置与热重载
+## Search and selection
 
-Core 按 `manifest.toml` 的 `[[settings_schema]]` 生成配置 UI，经 `PUT /api/v1/plugins/{id}/config` 保存，再通过 IPC 的 `plugin.configure` 交给进程。当前配置包括来源偏好、是否优先逐字歌词、是否启用缓存，以及 inline translation / 请求 timeout 等实现参数。新增字段时同步 schema、配置解析默认值和测试；未知值回落到安全默认值，timeout 设置上下限。插件需要在 configure 通知后更新内存配置，不要求重启。
+The configured provider list controls which sources are contacted and their request order. A selected source_preference or request-level provider hint can move an enabled source to the front; neither can re-enable a provider removed from source_order.
 
-## 新增歌词源（provider 模块）
+Each provider uses format_order when it has multiple lyric formats. The aggregator then ranks returned candidates by format, real word timing when requested, and configured source order. For NetEase and QQ Music, a matched platform ID also triggers the AMLL lookup when enabled. QQ Music IDs are tried in mirror-key order using both mid and the numeric song ID. A usable TTML candidate joins the same format ranking as provider results.
 
-以现有 `src/providers/` 为模板：新建 `provider_x.rs`，实现候选搜索与按候选 ID 获取歌词，使用统一 HTTP client/timeout，检查状态码、响应尺寸和 JSON/XML 字段；在 `providers/mod.rs` 注册来源 dispatch。来源唯一键用内部稳定标识，展示名称和隐私说明放在公开元数据/文档，不让 Core 按来源名写死 UI 分支。`search_candidates` 应返回可供用户核对的标题/艺人/时长；`fetch_candidate` 只取被选中的候选。加本地 fixture 测试覆盖空响应、畸形 JSON、编码异常、无歌词及逐字格式解析。新增网络目的地要更新 `data_sources`、`privacy_summary` 与权限说明。
+local_only and an empty provider order return without network requests. Candidate search and explicit candidate fetch also respect provider removal. Cache entries include all output-affecting settings, including source and format order, AMLL enablement and template, post-processing options, inline translation, and timeout. A hot-reloaded setting change therefore does not reuse a result produced under the old settings.
 
-## 跨平台构建与打包
+## Post-processing pipeline
 
-网络 TLS 使用 Rustls 路径，避免引入 OpenSSL 系统依赖。新增 crate 前先检查许可证、传递依赖和目标平台支持；不要把 token 或 TLS 私钥打入发布物。Rust 工具链需支持各目标平台，依赖锁文件 `Cargo.lock` 应随源码提交。
+src/postprocess.rs keeps transformations independent from network providers and parsers. apply runs the enabled passes in this order:
 
-```sh
-cargo test --manifest-path plugins/online-lyrics/Cargo.toml
-cargo build --release --manifest-path plugins/online-lyrics/Cargo.toml
-./scripts/package-plugin.sh online-lyrics
-```
+1. detect_background_lyrics sets is_bg only for a complete, non-empty parenthesized row. It never clears an existing source marker.
+2. normalize_spaces trims and compresses row text, translation, romanization, and word fragments. It removes spaces between adjacent CJK characters and retains a single separator between English word fragments.
+3. auto_generate_word_by_word leaves non-empty source word arrays alone. It uses a valid row end or the next timestamp in the same background/main group. CJK code points become single tokens; contiguous non-CJK alphanumeric text becomes a word token, with punctuation kept beside its token. Token duration is proportional to visible token length and the final token ends exactly at the row boundary.
+4. When clean_unintentional_overlaps is enabled, rows are stably time-sorted, close background boundaries are aligned to a nearby overlapping main row, and a main row is shortened only for an overlap of at most 750 ms. Rows marked is_bg or is_duet are not shortened.
 
-打包会构建与当前 Linux 架构对应的 release executable，生成 `.tar.gz` 与 `.sha256`。按目标系统分别构建；在 Settings → Plugins → Install / Upgrade 上传归档，并验证启用后的 search、候选搜索、人工 fetch、配置变更与缓存行为。签名流程和通用 manifest 约定见仓库总 README。
+New transformations should operate on LyricsV1Line and keep source timing and flags where they already carry useful information. Add a focused unit test in postprocess.rs for each behavior, then call it from apply so every provider follows the same pipeline.
+
+## RPC and source development
+
+The plugin speaks JSON-RPC 2.0 over the Core Content-Length IPC framing:
+
+- lyrics.search resolves the configured providers and returns ranked items.
+- lyrics.search_candidates lists human-selectable song matches for an enabled provider.
+- lyrics.fetch_candidate fetches the selected platform ID and applies the same post-processing and AMLL enhancement rules.
+
+Relevant files:
+
+- src/config.rs: defaults, validation, provider and format order, cache fingerprint material.
+- src/providers/: provider search and format parsing adapters; providers::client creates the shared Rustls HTTP agent.
+- src/providers/amll.rs: AMLL URL expansion, response extraction, and TTML parsing for known platform IDs.
+- src/parser.rs: LRC, YRC, QRC, KRC, and TTML conversion.
+- src/postprocess.rs: background detection, overlap cleanup, spacing, and estimated word timing.
+- src/matcher.rs: metadata candidate scoring and common candidate construction.
+- src/cache.rs: bounded cache with request and output-configuration fingerprinting.
+- src/main.rs: RPC dispatch and source/format candidate routing.
+
+For a new source, add candidate search and fetch functions in a provider module, register it in providers/mod.rs, add its name to config.rs validation, and expose it through source_order documentation and schema descriptions. Handle missing fields and unsuccessful responses as an empty result so another enabled source can run. Keep provider attribution and format names in the common model.
+
+## Build, test, and package
+
+    cargo test --manifest-path plugins/online-lyrics/Cargo.toml
+    ./scripts/package-plugin.sh online-lyrics
+    ldd plugins/online-lyrics/target/release/soraaudio-online-lyrics
+
+The package script creates a Linux archive and SHA-256 sidecar under dist/. Check the release executable with ldd; it should not list libssl or libcrypto.

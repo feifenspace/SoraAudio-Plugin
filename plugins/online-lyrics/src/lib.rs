@@ -1,7 +1,9 @@
 pub mod cache;
+pub mod config;
 pub mod ipc;
 pub mod matcher;
 pub mod parser;
+pub mod postprocess;
 pub mod providers;
 pub mod qrc_des;
 pub mod types;

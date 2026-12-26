@@ -206,6 +206,7 @@ pub fn parse_candidate(
         attribution: None,
         license_note: None,
         lines,
+        platform_track_ids: Vec::new(),
     })
 }
 #[cfg(test)]
