@@ -5,3 +5,30 @@
 [data-theme="midnight"] .song-context-portal { background: rgba(10, 32, 36, 0.96); }
 [data-theme="black"] .song-context-portal { background: rgba(12, 12, 14, 0.97); }
 [data-theme="light"] .song-context-portal { background: rgba(255, 255, 255, 0.97); box-shadow: 0 16px 36px rgba(15, 23, 42, 0.16); }
+
+/* User-controlled font, wallpaper, density, and motion contracts. */
+body, button, input, select, textarea { font-family: var(--font-ui, var(--font-family-ui)); }
+.full-player-lyrics, .full-player-lyric-line { font-family: var(--font-lyric, var(--font-ui, var(--font-family-ui))); }
+
+[data-bg-style="image"] .app-shell.sense-app-shell { background: transparent; }
+[data-bg-style="image"] .sense-app-shell .sense-stage { background: transparent; }
+[data-bg-style="image"] .sense-app-shell .sense-page-header { background: color-mix(in srgb, var(--bg-app) 72%, transparent); }
+[data-bg-style="image"] .surface-card,
+[data-bg-style="image"] .settings-card,
+[data-bg-style="image"] .dialog-panel,
+[data-bg-style="image"] .queue-pane,
+[data-bg-style="image"] .song-context-portal {
+  border-color: color-mix(in srgb, var(--border-strong) 76%, white 12%);
+  background-color: color-mix(in srgb, var(--bg-card) 78%, transparent);
+  -webkit-backdrop-filter: blur(24px) saturate(145%);
+  backdrop-filter: blur(24px) saturate(145%);
+}
+[data-bg-style="image"] :is(h1, h2, h3, .song-list-title, .browse-title, .release-title) { text-shadow: 0 1px 7px rgba(0, 0, 0, .32); }
+
+[data-density="compact"] .song-list-shell .song-list-row { min-height: 46px; gap: 6px; }
+[data-density="compact"] .song-list-shell .song-list-cover { width: 34px; height: 34px; }
+[data-density="compact"] .song-list-shell[data-style="comfortable"] .song-list-row { padding-top: 2px; padding-bottom: 2px; }
+
+[data-reduce-motion="true"] *,
+[data-reduce-motion="true"] *::before,
+[data-reduce-motion="true"] *::after { scroll-behavior: auto !important; animation-delay: 0ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-delay: 0ms !important; transition-duration: .01ms !important; }

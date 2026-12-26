@@ -148,6 +148,8 @@
   --cover-radius: 12px;
   --cover-radius-lg: 16px;
   --glass-base: rgba(28, 28, 34, 0.42);
+  --font-ui: var(--font-family-ui);
+  --font-lyric: var(--font-family-ui);
 }
 
 [data-theme="dark"], [data-theme="midnight"], [data-theme="black"] {
@@ -233,9 +235,43 @@
 
 * { box-sizing: border-box; }
 html, body { font-optical-sizing: auto; font-kerning: normal; }
-body, button, input, select, textarea { font-family: var(--font-family-ui); }
+body, button, input, select, textarea { font-family: var(--font-ui, var(--font-family-ui)); }
 body { background: var(--bg-canvas); color: var(--text-primary); }
 .app-shell.sense-app-shell { position: relative; display: block; width: 100%; height: 100dvh; overflow: hidden; background: var(--bg-canvas); }
+
+/* Restrained accent mixing keeps each palette recognizable. */
+[data-global-tint="true"][data-theme="dark"] {
+  --bg-canvas: color-mix(in srgb, #171717 94%, var(--accent) 6%);
+  --bg-app: color-mix(in srgb, #171717 94%, var(--accent) 6%);
+  --bg-sidebar: color-mix(in srgb, #171717 93%, var(--accent) 7%);
+  --bg-surface: color-mix(in srgb, #202020 95%, var(--accent) 5%);
+  --bg-panel: color-mix(in srgb, #202020 95%, var(--accent) 5%);
+  --bg-card: color-mix(in srgb, #252525 94%, var(--accent) 6%);
+}
+[data-global-tint="true"][data-theme="midnight"] {
+  --bg-canvas: color-mix(in srgb, #081f22 94%, var(--accent) 6%);
+  --bg-app: color-mix(in srgb, #081f22 94%, var(--accent) 6%);
+  --bg-sidebar: color-mix(in srgb, #081f22 93%, var(--accent) 7%);
+  --bg-surface: color-mix(in srgb, #0c292d 94%, var(--accent) 6%);
+  --bg-panel: color-mix(in srgb, #0c292d 94%, var(--accent) 6%);
+  --bg-card: color-mix(in srgb, #12383a 92%, var(--accent) 8%);
+}
+[data-global-tint="true"][data-theme="black"] {
+  --bg-canvas: color-mix(in srgb, #000 94%, var(--accent) 6%);
+  --bg-app: color-mix(in srgb, #000 94%, var(--accent) 6%);
+  --bg-sidebar: color-mix(in srgb, #000 93%, var(--accent) 7%);
+  --bg-surface: color-mix(in srgb, #090909 94%, var(--accent) 6%);
+  --bg-panel: color-mix(in srgb, #090909 94%, var(--accent) 6%);
+  --bg-card: color-mix(in srgb, #111 92%, var(--accent) 8%);
+}
+[data-global-tint="true"][data-theme="light"] {
+  --bg-canvas: color-mix(in srgb, #f5f5f7 97%, var(--accent) 3%);
+  --bg-app: color-mix(in srgb, #f5f5f7 97%, var(--accent) 3%);
+  --bg-sidebar: color-mix(in srgb, #f5f5f7 96%, var(--accent) 4%);
+  --bg-surface: color-mix(in srgb, #fff 97%, var(--accent) 3%);
+  --bg-panel: color-mix(in srgb, #fff 97%, var(--accent) 3%);
+  --bg-card: color-mix(in srgb, #fff 96%, var(--accent) 4%);
+}
 
 .sense-page-header { position: fixed; z-index: 30; top: 0; right: 0; left: 0; display: grid; height: 56px; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 12px; border: 0; padding: 0 20px; background: var(--bg-canvas); -webkit-backdrop-filter: none; backdrop-filter: none; pointer-events: none; }
 [data-theme="light"] .sense-page-header { background: var(--bg-canvas); }

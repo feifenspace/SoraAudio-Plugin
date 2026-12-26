@@ -56,9 +56,52 @@ capabilities = []
 | 主色 | `--accent`, `--accent-light`, `--accent-dark`, `--accent-rgb`, `--accent-hover`, `--accent-ink`, `--accent-soft`, `--gold-glow` |
 | 文字 | `--text-primary`, `--text-heading`, `--text-secondary`, `--text-muted` |
 | 圆角 | `--cover-radius-sm`, `--cover-radius`, `--cover-radius-lg` |
-| 字体与节奏 | `--font-family-ui`, `--font-family-mono`, `--font-size-caption`, `--font-size-std`, `--font-size-sub`, `--font-size-meta`, `--ease-spring`, `--dur-spring` |
+| 字体与节奏 | `--font-ui`, `--font-lyric`, `--font-family-ui`, `--font-family-mono`, `--font-size-caption`, `--font-size-std`, `--font-size-sub`, `--font-size-meta`, `--ease-spring`, `--dur-spring` |
 
 Core 用 `[data-theme="dark"]`、`[data-theme="midnight"]`、`[data-theme="black"]`（OLED）和 `[data-theme="light"]` 选择器表达 palette。主题应为每个选择器设置足够的背景、文字、边框和强调色对比；也可用 `:root` 提供缺省。保持文本至少 11px，确保焦点、禁用、错误、播放状态仍清晰。不要假设用户只用暗色，也不要把 theme plugin 和 Core 的原生 palette 选择混为一谈。
+
+## 外观变量与根节点属性契约
+
+Core 在 `html` 根节点写入以下属性和变量。主题插件可以据此调整颜色、可读性和动效；这些值属于界面偏好，不代表插件设置。
+
+| 契约 | 值与用途 |
+| --- | --- |
+| `data-theme` | 已解析的 `dark`、`midnight`、`black` 或 `light` 调色板；系统模式会解析成其中一个实际值 |
+| `data-theme-mode` | 用户选择的 `dark`、`midnight`、`black`、`light` 或 `system` |
+| `data-global-tint="true"` | 将 `var(--accent)` 以克制比例混合到应用、侧栏、卡片和玻璃表面；建议四种主题底色分别设置混色比例 |
+| `data-bg-style="image"` | Core 正在显示本地压缩背景图；插件应增加表面透明度、玻璃模糊、边框清晰度和标题阴影 |
+| `data-density="comfortable" \| "compact"` | 列表密度偏好；紧凑模式可减少行高和封面尺寸 |
+| `data-reduce-motion="true"` | 收敛 CSS 动画、过渡与滚动行为；插件必须避免覆盖此偏好 |
+| `data-route-transition` | `none`、`fade`、`slide` 或 `zoom`，表示 Core 主视图切换效果 |
+| `--font-ui` | 界面字体栈；用于 `body`、按钮、表单与一般控件 |
+| `--font-lyric` | 全屏歌词字体栈；未单独选择时跟随 `--font-ui` |
+
+`data-bg-style="image"` 时，Core 会在页面内容后放置固定 GPU 背景层并强制使用暗色高对比基础调色板。主题只需通过半透明 `--bg-surface` / `--bg-card`、清楚的 `--border-strong` 和文字阴影保持可读性，不应自行重复绘制背景图。
+
+示例：
+
+```css
+[data-global-tint="true"][data-theme="dark"] {
+  --bg-app: color-mix(in srgb, #171717 94%, var(--accent) 6%);
+  --bg-card: color-mix(in srgb, #252525 94%, var(--accent) 6%);
+}
+
+[data-bg-style="image"] .surface-card {
+  border-color: color-mix(in srgb, var(--border-strong) 76%, white 12%);
+  background-color: color-mix(in srgb, var(--bg-card) 78%, transparent);
+  backdrop-filter: blur(24px) saturate(145%);
+}
+
+body, button, input, select, textarea { font-family: var(--font-ui, var(--font-family-ui)); }
+.full-player-lyrics { font-family: var(--font-lyric, var(--font-ui, var(--font-family-ui))); }
+
+[data-density="compact"] .song-list-row { min-height: 46px; }
+[data-reduce-motion="true"] *,
+[data-reduce-motion="true"] *::before,
+[data-reduce-motion="true"] *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+```
+
+主题规则应以 `var(--accent)` 和 `color-mix()` 派生着色，不要把用户自定义强调色替换成固定品牌色。文字字号仍须至少 11px，并为有背景图的场景保留深色文字阴影、半透明表面和可辨识的焦点边框。
 
 ## 从模板创建主题
 
