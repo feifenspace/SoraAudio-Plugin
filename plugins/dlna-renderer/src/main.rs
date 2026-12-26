@@ -427,6 +427,10 @@ fn run() -> io::Result<()> {
                             .get("bits_per_sample")
                             .and_then(Value::as_u64)
                             .unwrap_or(16) as u16,
+                        floating_point: params
+                            .get("floating_point")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                     };
                     let title = params
                         .get("title")
@@ -450,6 +454,7 @@ fn run() -> io::Result<()> {
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
                     let server = stream_server::StreamServer::start(spec)?;
+                    server.set_epoch(playback_epoch);
                     let stop_flag = Arc::new(AtomicBool::new(false));
                     if let Some(pipe_path) = params
                         .get("pipe_endpoint")
@@ -468,8 +473,9 @@ fn run() -> io::Result<()> {
                                             session.set_epoch(header.playback_epoch);
                                             if header.flags & ipc::PIPE_FLAG_DRAIN != 0 {
                                                 session.finish_epoch(header.playback_epoch);
-                                            } else {
-                                                session.push(header.playback_epoch, &payload);
+                                            } else if !session.push(header.playback_epoch, &payload)
+                                            {
+                                                break;
                                             }
                                         }
                                         Ok(None) | Err(_) => break,

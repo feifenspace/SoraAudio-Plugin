@@ -16,6 +16,7 @@ pub struct AudioSpec {
     pub sample_rate_hz: u32,
     pub channels: u16,
     pub bits_per_sample: u16,
+    pub floating_point: bool,
 }
 
 impl Default for AudioSpec {
@@ -24,6 +25,7 @@ impl Default for AudioSpec {
             sample_rate_hz: 44_100,
             channels: 2,
             bits_per_sample: 16,
+            floating_point: false,
         }
     }
 }
@@ -42,7 +44,7 @@ pub fn wav_header(data_bytes: u32, spec: AudioSpec) -> [u8; 44] {
     header[8..12].copy_from_slice(b"WAVE");
     header[12..16].copy_from_slice(b"fmt ");
     header[16..20].copy_from_slice(&16u32.to_le_bytes());
-    header[20..22].copy_from_slice(&1u16.to_le_bytes());
+    header[20..22].copy_from_slice(&(if spec.floating_point { 3u16 } else { 1u16 }).to_le_bytes());
     header[22..24].copy_from_slice(&spec.channels.to_le_bytes());
     header[24..28].copy_from_slice(&spec.sample_rate_hz.to_le_bytes());
     header[28..32].copy_from_slice(&byte_rate.to_le_bytes());
@@ -56,6 +58,7 @@ pub fn wav_header(data_bytes: u32, spec: AudioSpec) -> [u8; 44] {
 struct QueueState {
     epoch: u64,
     closed: bool,
+    client_epoch: Option<u64>,
     bytes_queued: usize,
     chunks: VecDeque<Vec<u8>>,
 }
@@ -85,6 +88,7 @@ impl StreamServer {
             state: Mutex::new(QueueState {
                 epoch: 0,
                 closed: false,
+                client_epoch: None,
                 bytes_queued: 0,
                 chunks: VecDeque::new(),
             }),
@@ -125,30 +129,49 @@ impl StreamServer {
                 state.chunks.clear();
                 state.bytes_queued = 0;
                 state.closed = false;
+                state.client_epoch = None;
                 self.shared.notify.notify_all();
             }
         }
     }
 
-    pub fn push(&self, epoch: u64, payload: &[u8]) {
+    pub fn push(&self, epoch: u64, payload: &[u8]) -> bool {
         if payload.is_empty() || self.shared.active_epoch.load(Ordering::SeqCst) != epoch {
-            return;
+            return true;
         }
-        if let Ok(mut state) = self.shared.state.lock() {
-            if state.epoch != epoch || state.closed {
-                return;
-            }
-            while state.bytes_queued + payload.len() > MAX_QUEUED_BYTES {
-                if let Some(dropped) = state.chunks.pop_front() {
-                    state.bytes_queued = state.bytes_queued.saturating_sub(dropped.len());
-                } else {
-                    break;
+        for chunk in payload.chunks(MAX_QUEUED_BYTES) {
+            let Ok(mut state) = self.shared.state.lock() else {
+                return false;
+            };
+            while state.bytes_queued.saturating_add(chunk.len()) > MAX_QUEUED_BYTES {
+                if state.epoch != epoch
+                    || state.closed
+                    || self.shared.shutdown.load(Ordering::Acquire)
+                    || self.shared.active_epoch.load(Ordering::SeqCst) != epoch
+                {
+                    return false;
                 }
+                let Ok((next, _)) = self
+                    .shared
+                    .notify
+                    .wait_timeout(state, Duration::from_millis(200))
+                else {
+                    return false;
+                };
+                state = next;
             }
-            state.bytes_queued += payload.len();
-            state.chunks.push_back(payload.to_vec());
+            if state.epoch != epoch
+                || state.closed
+                || self.shared.shutdown.load(Ordering::Acquire)
+                || self.shared.active_epoch.load(Ordering::SeqCst) != epoch
+            {
+                return false;
+            }
+            state.bytes_queued += chunk.len();
+            state.chunks.push_back(chunk.to_vec());
             self.shared.notify.notify_all();
         }
+        true
     }
 
     pub fn finish_epoch(&self, epoch: u64) {
@@ -189,10 +212,39 @@ fn write_chunk(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
 
 fn serve_client(mut stream: TcpStream, shared: &SharedStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let mut request = [0u8; 2048];
-    let _ = stream.read(&mut request);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let mut request = Vec::with_capacity(1024);
+    let mut byte = [0u8; 1];
+    while request.len() < 8192 && !request.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => request.push(byte[0]),
+        }
+    }
+    if !request.ends_with(b"\r\n\r\n") {
+        let _ = stream.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        return;
+    }
     let request_text = String::from_utf8_lossy(&request);
-    let is_head = request_text.starts_with("HEAD ");
+    let Some((method, path, _)) = request_text.lines().next().and_then(|line| {
+        let mut parts = line.split_whitespace();
+        Some((parts.next()?, parts.next()?, parts.next()?))
+    }) else {
+        return;
+    };
+    let is_head = method == "HEAD";
+    if (method != "GET" && !is_head) || path != "/audio.wav" {
+        let status = if path != "/audio.wav" {
+            "404 Not Found"
+        } else {
+            "405 Method Not Allowed"
+        };
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status}\r\nAllow: GET, HEAD\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        return;
+    }
 
     let headers = concat!(
         "HTTP/1.1 200 OK\r\n",
@@ -202,20 +254,39 @@ fn serve_client(mut stream: TcpStream, shared: &SharedStream) {
         "Connection: close\r\n",
         "Transfer-Encoding: chunked\r\n\r\n"
     );
-    if stream.write_all(headers.as_bytes()).is_err() {
+    if is_head {
+        if stream.write_all(headers.as_bytes()).is_err() {
+            return;
+        }
+        let _ = stream.write_all(b"0\r\n\r\n");
         return;
     }
-    if is_head {
-        let _ = stream.write_all(b"0\r\n\r\n");
+
+    let client_epoch = shared.active_epoch.load(Ordering::SeqCst);
+    {
+        let Ok(mut state) = shared.state.lock() else {
+            return;
+        };
+        if state.epoch != client_epoch
+            || (state.closed && state.chunks.is_empty())
+            || state.client_epoch.is_some()
+        {
+            let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+            return;
+        }
+        state.client_epoch = Some(client_epoch);
+    }
+    if stream.write_all(headers.as_bytes()).is_err() {
+        release_client(shared, client_epoch);
         return;
     }
 
     let wav = wav_header(UNKNOWN_WAV_DATA_SIZE, shared.spec);
     if write_chunk(&mut stream, &wav).is_err() {
+        release_client(shared, client_epoch);
         return;
     }
 
-    let client_epoch = shared.active_epoch.load(Ordering::SeqCst);
     loop {
         if shared.shutdown.load(Ordering::Relaxed) {
             break;
@@ -230,13 +301,10 @@ fn serve_client(mut stream: TcpStream, shared: &SharedStream) {
                 && guard.epoch == client_epoch
                 && !shared.shutdown.load(Ordering::Relaxed)
             {
-                let (new_guard, _) = match shared
+                let (new_guard, _) = shared
                     .notify
                     .wait_timeout(guard, Duration::from_millis(200))
-                {
-                    Ok(res) => res,
-                    Err(_) => return,
-                };
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard = new_guard;
             }
             if guard.epoch != client_epoch {
@@ -244,6 +312,7 @@ fn serve_client(mut stream: TcpStream, shared: &SharedStream) {
             }
             if let Some(chunk) = guard.chunks.pop_front() {
                 guard.bytes_queued = guard.bytes_queued.saturating_sub(chunk.len());
+                shared.notify.notify_all();
                 Some(chunk)
             } else if guard.closed || shared.shutdown.load(Ordering::Relaxed) {
                 break;
@@ -261,6 +330,17 @@ fn serve_client(mut stream: TcpStream, shared: &SharedStream) {
 
     let _ = stream.write_all(b"0\r\n\r\n");
     let _ = stream.flush();
+    release_client(shared, client_epoch);
+}
+
+fn release_client(shared: &SharedStream, epoch: u64) {
+    if let Ok(mut state) = shared.state.lock()
+        && state.epoch == epoch
+        && state.client_epoch == Some(epoch)
+    {
+        state.client_epoch = None;
+        shared.notify.notify_all();
+    }
 }
 
 #[cfg(test)]
@@ -275,6 +355,7 @@ mod tests {
                 sample_rate_hz: 48_000,
                 channels: 2,
                 bits_per_sample: 16,
+                floating_point: false,
             },
         );
         assert_eq!(&header[0..4], b"RIFF");
