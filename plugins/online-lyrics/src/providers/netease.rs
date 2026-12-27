@@ -147,27 +147,9 @@ pub fn search(
     timeout: u64,
     format_order: &[String],
 ) -> Result<Option<super::ProviderResult>, String> {
-    let q = if let Some(artist) = r.artists.first().filter(|a| !a.trim().is_empty()) {
-        format!("{} {}", r.title, artist)
-    } else {
-        r.title.clone()
+    let Some(song) = super::search_best_song(r, |q| search_candidates(q, timeout)) else {
+        return Ok(None);
     };
-    let mut best: Option<SongCandidate> = None;
-    let mut best_score = 0.35;
-    for candidate in search_candidates(&q, timeout) {
-        let score = matcher::score(
-            r,
-            &candidate.title,
-            &candidate.artists,
-            candidate.album.as_deref(),
-            candidate.duration_ms,
-        );
-        if score > best_score {
-            best_score = score;
-            best = Some(candidate);
-        }
-    }
-    let Some(song) = best else { return Ok(None) };
     let lyric = fetch_by_id(&song.id, r, timeout, format_order)?;
     Ok(Some(super::ProviderResult {
         candidate: lyric,

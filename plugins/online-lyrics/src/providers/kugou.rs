@@ -134,20 +134,7 @@ pub fn fetch_by_id(
 }
 
 pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCandidate>, String> {
-    let q = std::iter::once(r.title.as_str())
-        .chain(r.artists.iter().map(String::as_str))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut best = None;
-    let mut score = 0.35;
-    for x in search_candidates(&q, r.duration_ms, timeout) {
-        let sc = matcher::score(r, &x.title, &x.artists, x.album.as_deref(), x.duration_ms);
-        if sc > score {
-            score = sc;
-            best = Some(x);
-        }
-    }
-    match best {
+    match super::search_best_song(r, |q| search_candidates(q, r.duration_ms, timeout)) {
         Some(x) => fetch_by_id(&x.id, x.accesskey.as_deref().unwrap_or(""), r, timeout),
         None => Ok(None),
     }

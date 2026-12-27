@@ -55,7 +55,69 @@ pub fn fetch_candidate(
 }
 
 pub fn candidate_search(req: &CandidatesSearchRequest, timeout: u64) -> Vec<SongCandidate> {
-    search_candidates(&req.platform, &req.keyword, req.duration_ms, timeout)
+    let results = search_candidates(&req.platform, &req.keyword, req.duration_ms, timeout);
+    if !results.is_empty() {
+        return results;
+    }
+    let simplified = crate::matcher::to_simplified(&req.keyword);
+    if simplified != req.keyword {
+        return search_candidates(&req.platform, &simplified, req.duration_ms, timeout);
+    }
+    results
+}
+
+pub fn search_best_song<F>(r: &LyricsSearchRequest, mut fetch_fn: F) -> Option<SongCandidate>
+where
+    F: FnMut(&str) -> Vec<SongCandidate>,
+{
+    let title = crate::matcher::to_simplified(r.title.trim());
+    if title.is_empty() {
+        return None;
+    }
+    let artist = r
+        .artists
+        .first()
+        .map(|a| crate::matcher::to_simplified(a.trim()))
+        .filter(|a| !a.is_empty());
+    let primary_query = match &artist {
+        Some(a) => format!("{title} {a}"),
+        None => title.clone(),
+    };
+    let mut best: Option<SongCandidate> = None;
+    let mut best_score = 0.35;
+    for candidate in fetch_fn(&primary_query) {
+        let sc = crate::matcher::score(
+            r,
+            &candidate.title,
+            &candidate.artists,
+            candidate.album.as_deref(),
+            candidate.duration_ms,
+        );
+        if sc > best_score {
+            best_score = sc;
+            best = Some(candidate);
+        }
+    }
+    // Fallback to simplified title-only search when artist tags use a different script
+    // (e.g. English artist "Faye Wong" with Chinese title "胡思亂想").
+    // Require a stricter score (>= 0.60) so title-only fallback never picks an unrelated cover.
+    if artist.is_some() && best_score < 0.55 {
+        let mut fallback_score = best_score.max(0.60);
+        for candidate in fetch_fn(&title) {
+            let sc = crate::matcher::score(
+                r,
+                &candidate.title,
+                &candidate.artists,
+                candidate.album.as_deref(),
+                candidate.duration_ms,
+            );
+            if sc > fallback_score {
+                fallback_score = sc;
+                best = Some(candidate);
+            }
+        }
+    }
+    best
 }
 pub fn fetch(
     source: &str,

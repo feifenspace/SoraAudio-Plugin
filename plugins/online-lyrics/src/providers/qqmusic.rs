@@ -223,21 +223,9 @@ pub fn search(
     timeout: u64,
     format_order: &[String],
 ) -> Result<Option<super::ProviderResult>, String> {
-    let q = if let Some(a) = r.artists.first().filter(|a| !a.trim().is_empty()) {
-        format!("{} {}", r.title, a)
-    } else {
-        r.title.clone()
+    let Some(song) = super::search_best_song(r, |q| search_candidates(q, timeout)) else {
+        return Ok(None);
     };
-    let mut best = None;
-    let mut score = 0.35;
-    for x in search_candidates(&q, timeout) {
-        let sc = matcher::score(r, &x.title, &x.artists, x.album.as_deref(), x.duration_ms);
-        if sc > score {
-            score = sc;
-            best = Some(x)
-        }
-    }
-    let Some(song) = best else { return Ok(None) };
     let mut ids = Vec::new();
     if let Some(mid) = song.mid.as_ref() {
         ids.push(mid.clone());

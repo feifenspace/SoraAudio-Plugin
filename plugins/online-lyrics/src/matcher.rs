@@ -4,8 +4,12 @@ use crate::{
 };
 use std::collections::HashSet;
 
+pub fn to_simplified(s: &str) -> String {
+    fast2s::convert(s)
+}
+
 pub fn normalize(s: &str) -> String {
-    let lower = s.to_lowercase();
+    let lower = to_simplified(s).to_lowercase();
     let mut out = String::new();
     let mut paren: usize = 0;
     for c in lower.chars() {
@@ -230,6 +234,23 @@ mod tests {
         );
         assert_eq!(score(&r, "song", &["one".into()], None, Some(120_000)), 0.0);
     }
+    #[test]
+    fn traditional_and_simplified_chinese_match_identically() {
+        assert_eq!(normalize("胡思亂想"), normalize("胡思乱想"));
+        assert_eq!(normalize("但願人長久"), normalize("但愿人长久"));
+        let req = LyricsSearchRequest {
+            track_id: "t1".into(),
+            title: "胡思亂想".into(),
+            artists: vec!["Faye Wong".into()],
+            album: Some("Hu Si Luan Xiang".into()),
+            duration_ms: Some(235_000),
+            isrc: None,
+            preferred_languages: vec![],
+        };
+        let sc = score(&req, "胡思乱想", &["王菲".into()], Some("胡思乱想"), Some(235_000));
+        assert!(sc >= 0.80, "expected strong match score, got {sc}");
+    }
+
     #[test]
     fn plain_candidate_has_untimed_lines() {
         let req = LyricsSearchRequest {
