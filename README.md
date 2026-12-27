@@ -50,6 +50,43 @@ default = true
 
 Core 将配置保存到 `PUT /api/v1/plugins/{id}/config`，并在 IPC `plugin.configure` 中传给进程。插件仍须验证输入、为缺少字段提供合理默认值，并支持重载后的配置。
 
+### 多语言文案
+
+插件负责声明自己的多语言显示文案。Core 会按完整 locale（例如 `zh-CN`）、语言代码（例如 `zh`）的顺序查找对应译文，并在没有匹配项时回退到普通 `name`、`description` 或 `label` 字段。旧 manifest 可以省略所有 `*_i18n` 字段。
+
+插件名称和说明使用 `[plugin.name_i18n]` 与 `[plugin.description_i18n]` 表。设置标题、说明和选项标题可以使用内联表：
+
+```toml
+[plugin]
+name = "Example Plugin"
+description = "An example plugin description."
+
+[plugin.name_i18n]
+"zh-CN" = "示例插件"
+en = "Example Plugin"
+
+[plugin.description_i18n]
+"zh-CN" = "用于展示插件多语言声明的示例。"
+en = "An example of localized plugin metadata."
+
+[[settings_schema]]
+key = "quality"
+label = "Preferred quality"
+label_i18n = { "zh-CN" = "首选音质", en = "Preferred quality" }
+description = "Choose the preferred quality."
+description_i18n = { "zh-CN" = "选择首选音质。", en = "Choose the preferred quality." }
+kind = "select"
+default = "balanced"
+[[settings_schema.options]]
+value = "balanced"
+label = "Balanced"
+label_i18n = { "zh-CN" = "均衡", en = "Balanced" }
+```
+
+为每种语言提供准确、自然的译文。稳定配置键和选项 `value` 不随界面语言变化，译文只影响显示。
+
+如果某个 select 选项也适用于 Core 的通用播放器菜单或搜索筛选，可在选项表中声明 `surfaces = ["player_menu", "search_filter"]`。Core 只读取这些通用展示位置标记，不依赖插件的设置键或选项值。未声明的设置选项仍只显示在插件配置表单中。
+
 ## 构建、打包、签名和安装
 
 ```sh

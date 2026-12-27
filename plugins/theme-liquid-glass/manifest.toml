@@ -10,6 +10,12 @@ authors = ["SoraAudio Plugin Contributors"]
 license = "MIT OR Apache-2.0"
 source_url = "https://github.com/feifenspace/SoraAudio-Plugin/tree/main/plugins/theme-liquid-glass"
 privacy_summary = "CSS-only styling; does not execute scripts or access Core data."
+[plugin.name_i18n]
+"zh-CN" = "SoraAudio 液态玻璃主题"
+en = "SoraAudio Liquid Glass"
+[plugin.description_i18n]
+"zh-CN" = "为 SoraAudio 提供半透明磨砂玻璃风格的界面主题。"
+en = "A translucent frosted-glass appearance theme for SoraAudio."
 
 [runtime]
 kind = "static_asset"

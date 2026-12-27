@@ -10,6 +10,12 @@ license = "MIT OR Apache-2.0"
 source_url = "https://github.com/feifenspace/SoraAudio-Plugin/tree/main/plugins/online-lyrics"
 privacy_summary = "Sends only track metadata (title, artist, album, duration) to configured online lyrics providers."
 data_sources = ["NetEase Cloud Music", "Kugou Music", "LRCLIB", "QQ Music", "AMLL TTML DB"]
+[plugin.name_i18n]
+"zh-CN" = "SoraAudio 在线歌词"
+en = "SoraAudio Online Lyrics"
+[plugin.description_i18n]
+"zh-CN" = "从多个在线来源搜索并匹配同步歌词，支持智能来源选择、格式偏好设置和本地缓存。"
+en = "Searches multiple online sources for synchronized lyrics with smart source selection, format preferences, and a local cache."
 [runtime]
 kind = "external_ipc"
 entrypoint = "soraaudio-online-lyrics"
@@ -25,21 +31,33 @@ label = "Source preference"
 kind = "select"
 default = "auto"
 description = "Select one online provider to try first, or use the configured provider order. Local only disables all online requests."
+label_i18n = { "zh-CN" = "来源偏好", en = "Source preference" }
+description_i18n = { "zh-CN" = "选择优先尝试的在线来源，或按已配置的来源顺序搜索。仅本地歌词会停用所有在线请求。", en = "Choose the online provider to try first, or use the configured provider order. Local-only mode disables all online requests." }
 [[settings_schema.options]]
 value = "auto"
 label = "Smart selection"
+label_i18n = { "zh-CN" = "智能选择", en = "Smart selection" }
+surfaces = ["player_menu"]
 [[settings_schema.options]]
 value = "qqmusic"
 label = "Prefer QQ Music (QM)"
+label_i18n = { "zh-CN" = "优先 QQ 音乐 (QM)", en = "Prefer QQ Music (QM)" }
+surfaces = ["player_menu", "search_filter"]
 [[settings_schema.options]]
 value = "kugou"
 label = "Prefer Kugou (KG)"
+label_i18n = { "zh-CN" = "优先酷狗 (KG)", en = "Prefer Kugou (KG)" }
+surfaces = ["player_menu", "search_filter"]
 [[settings_schema.options]]
 value = "netease"
 label = "Prefer NetEase Cloud Music (NCM)"
+label_i18n = { "zh-CN" = "优先网易云 (NCM)", en = "Prefer NetEase Cloud Music (NCM)" }
+surfaces = ["player_menu", "search_filter"]
 [[settings_schema.options]]
 value = "local_only"
 label = "Local lyrics only"
+label_i18n = { "zh-CN" = "仅使用本地歌词", en = "Local lyrics only" }
+surfaces = ["player_menu"]
 
 [[settings_schema]]
 key = "source_order"
@@ -47,6 +65,8 @@ label = "Provider order"
 kind = "string"
 default = "netease,qqmusic,kugou,lrclib"
 description = "Comma-separated provider order. Supported names are netease, qqmusic, kugou, and lrclib. Remove a name to disable that provider; an empty value disables all providers."
+label_i18n = { "zh-CN" = "来源顺序", en = "Provider order" }
+description_i18n = { "zh-CN" = "用逗号分隔来源名称，支持 netease、qqmusic、kugou 和 lrclib。移除名称可停用对应来源，留空则停用所有来源。", en = "Comma-separated provider order. Supported names are netease, qqmusic, kugou, and lrclib. Remove a name to disable that provider, or leave empty to disable all providers." }
 
 [[settings_schema]]
 key = "format_order"
@@ -54,6 +74,8 @@ label = "Lyric format order"
 kind = "string"
 default = "ttml,yrc,qrc,krc,lrc"
 description = "Comma-separated preference order for lyric formats. Supported names are ttml, yrc, qrc, krc, and lrc."
+label_i18n = { "zh-CN" = "歌词格式顺序", en = "Lyric format order" }
+description_i18n = { "zh-CN" = "用逗号分隔歌词格式的优先顺序，支持 ttml、yrc、qrc、krc 和 lrc。", en = "Comma-separated preference order for lyric formats. Supported names are ttml, yrc, qrc, krc, and lrc." }
 
 [[settings_schema]]
 key = "prefer_word_timed"
@@ -61,6 +83,8 @@ label = "Prefer word-timed lyrics"
 kind = "boolean"
 default = true
 description = "Prefer candidates with real word-level timestamps when format quality is otherwise comparable."
+label_i18n = { "zh-CN" = "优先选择逐词定时歌词", en = "Prefer word-timed lyrics" }
+description_i18n = { "zh-CN" = "当歌词格式质量相近时，优先选择带有真实逐词时间戳的候选歌词。", en = "Prefer candidates with real word-level timestamps when format quality is otherwise comparable." }
 
 [[settings_schema]]
 key = "enable_online_ttml"
@@ -68,6 +92,8 @@ label = "Enable online TTML enhancement"
 kind = "boolean"
 default = true
 description = "Try the AMLL TTML database for NetEase and QQ Music song IDs, then fall back silently when no TTML is available."
+label_i18n = { "zh-CN" = "启用在线 TTML 增强", en = "Enable online TTML enhancement" }
+description_i18n = { "zh-CN" = "使用网易云和 QQ 音乐歌曲 ID 查询 AMLL TTML 数据库。没有可用 TTML 时会静默回退。", en = "Try the AMLL TTML database with NetEase and QQ Music song IDs, then fall back silently when no TTML is available." }
 
 [[settings_schema]]
 key = "amll_db_server"
@@ -75,6 +101,8 @@ label = "AMLL TTML database URL template"
 kind = "string"
 default = "https://api.amll.dev/v1/lyrics/get?{query}"
 description = "URL template for AMLL TTML lookups. {query} expands to the platform-specific ID parameter; {id} and {platform} are also supported. Legacy %s (ID) and %p (ncm-lyrics or qq-lyrics path) placeholders are accepted for mirrors."
+label_i18n = { "zh-CN" = "AMLL TTML 数据库 URL 模板", en = "AMLL TTML database URL template" }
+description_i18n = { "zh-CN" = "AMLL TTML 查询 URL 模板。{query} 会替换为平台对应的 ID 参数，也支持 {id} 和 {platform}。镜像站还可使用旧占位符 %s（ID）和 %p（ncm-lyrics 或 qq-lyrics 路径）。", en = "URL template for AMLL TTML lookups. {query} expands to the platform-specific ID parameter. {id} and {platform} are also supported, along with legacy %s (ID) and %p (ncm-lyrics or qq-lyrics path) placeholders for mirrors." }
 
 [[settings_schema]]
 key = "detect_background_lyrics"
@@ -82,6 +110,8 @@ label = "Detect background vocal lines"
 kind = "boolean"
 default = true
 description = "Mark lines wrapped completely in ASCII or full-width parentheses as background vocals, while retaining source background markers."
+label_i18n = { "zh-CN" = "识别背景和声歌词", en = "Detect background vocal lines" }
+description_i18n = { "zh-CN" = "将完全由半角或全角括号包裹的歌词标记为背景和声，同时保留来源自带的背景标记。", en = "Mark lines wrapped completely in ASCII or full-width parentheses as background vocals, while retaining source background markers." }
 
 [[settings_schema]]
 key = "auto_generate_word_by_word"
@@ -89,6 +119,8 @@ label = "Estimate word-level timing"
 kind = "boolean"
 default = false
 description = "Estimate word timestamps for untimed lyric lines using the line duration, splitting CJK text by character and other text by word."
+label_i18n = { "zh-CN" = "估算逐词时间戳", en = "Estimate word-level timing" }
+description_i18n = { "zh-CN" = "根据每行时长估算未定时歌词的逐词时间戳，中文、日文和韩文按字符拆分，其他文本按单词拆分。", en = "Estimate word timestamps for untimed lyric lines from the line duration, splitting CJK text by character and other text by word." }
 
 [[settings_schema]]
 key = "clean_unintentional_overlaps"
@@ -96,6 +128,8 @@ label = "Clean small lyric overlaps"
 kind = "boolean"
 default = true
 description = "Trim short overlaps between adjacent main vocal lines and align nearby main/background line boundaries. Duet and background overlaps are preserved."
+label_i18n = { "zh-CN" = "清理短时歌词重叠", en = "Clean small lyric overlaps" }
+description_i18n = { "zh-CN" = "裁剪相邻主唱歌词间的短时重叠，并对齐相邻主唱与背景歌词的边界。保留对唱和背景声部之间的重叠。", en = "Trim short overlaps between adjacent main vocal lines and align nearby main/background line boundaries. Duet and background overlaps are preserved." }
 
 [[settings_schema]]
 key = "normalize_spaces"
@@ -103,6 +137,8 @@ label = "Normalize lyric spacing"
 kind = "boolean"
 default = true
 description = "Trim line edges, collapse repeated whitespace, and remove accidental spaces between adjacent CJK characters without joining English words."
+label_i18n = { "zh-CN" = "规范歌词空格", en = "Normalize lyric spacing" }
+description_i18n = { "zh-CN" = "清理行首行尾空格、合并连续空白，并移除相邻中日韩字符之间的误插空格，同时保留英文单词间距。", en = "Trim line edges, collapse repeated whitespace, and remove accidental spaces between adjacent CJK characters without joining English words." }
 
 [[settings_schema]]
 key = "enable_cache"
@@ -110,6 +146,8 @@ label = "Enable local lyrics cache"
 kind = "boolean"
 default = true
 description = "Cache resolved lyrics in memory. Changes to source, format, TTML, and post-processing settings use a separate cache key."
+label_i18n = { "zh-CN" = "启用本地歌词缓存", en = "Enable local lyrics cache" }
+description_i18n = { "zh-CN" = "在内存中缓存已匹配的歌词。修改来源、格式、TTML 或后处理设置会使用独立缓存键。", en = "Cache resolved lyrics in memory. Changes to source, format, TTML, and post-processing settings use a separate cache key." }
 
 [[settings_schema]]
 key = "request_timeout_ms"
@@ -120,3 +158,5 @@ max = 15000
 step = 500
 default = 4500
 description = "Maximum timeout per provider request, from 1000 to 15000 milliseconds."
+label_i18n = { "zh-CN" = "来源请求超时（毫秒）", en = "Provider request timeout (ms)" }
+description_i18n = { "zh-CN" = "每个来源请求的最长等待时间，范围为 1000 至 15000 毫秒。", en = "Maximum timeout per provider request, from 1000 to 15000 milliseconds." }

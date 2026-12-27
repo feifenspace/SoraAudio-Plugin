@@ -10,6 +10,12 @@ authors = ["SoraAudio Plugin Contributors"]
 license = "MIT OR Apache-2.0"
 source_url = "https://github.com/feifenspace/SoraAudio-Plugin/tree/main/plugins/dlna-renderer"
 privacy_summary = "Only communicates on the local network (SSDP, SOAP, HTTP audio stream) with discovered DLNA renderers."
+[plugin.name_i18n]
+"zh-CN" = "SoraAudio DLNA 网络播放器"
+en = "SoraAudio DLNA Renderer"
+[plugin.description_i18n]
+"zh-CN" = "将 SoraAudio 音频投送到局域网内发现的 UPnP/DLNA MediaRenderer 设备。"
+en = "Cast SoraAudio playback to discovered UPnP/DLNA MediaRenderer devices on the local network."
 
 [runtime]
 kind = "external_ipc"
