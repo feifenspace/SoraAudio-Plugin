@@ -153,39 +153,63 @@ fn search(request: &LyricsSearchRequest, settings: &Config) -> LyricsSearchResul
     if sources.is_empty() {
         return LyricsSearchResult { items: Vec::new() };
     }
-    let total_ms = settings
-        .request_timeout_ms
-        .saturating_mul((sources.len() as u64).saturating_add(1))
-        .min(45_000);
+    // Query all configured providers in parallel and stop waiting at a hard
+    // wall-clock deadline (well inside the host's 8s RPC timeout) so a slow
+    // international provider (e.g. lrclib / amll) never stalls or drops fast
+    // results from other providers.
+    let total_ms = settings.request_timeout_ms.clamp(1_500, 4_500);
+    let provider_timeout_ms = settings.request_timeout_ms.min(2_500).max(500);
     let deadline = Instant::now() + Duration::from_millis(total_ms);
-    let mut candidates = Vec::new();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<LyricsCandidate>>();
+    let total_workers = sources.len();
     for source in &sources {
-        let remaining_ms = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis() as u64;
-        if remaining_ms == 0 {
+        let tx = tx.clone();
+        let source = source.clone();
+        let request = request.clone();
+        let settings = settings.clone();
+        std::thread::spawn(move || {
+            let mut local = Vec::new();
+            let remaining_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64;
+            if remaining_ms > 0 {
+                let timeout_ms = provider_timeout_ms.min(remaining_ms).max(1);
+                if let Ok(Some(result)) =
+                    providers::fetch(&source, &request, timeout_ms, &settings.format_order)
+                {
+                    let ttml_budget = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as u64;
+                    if ttml_budget >= 300 {
+                        append_ttml_alternative(
+                            &mut local,
+                            &result.platform_track_ids,
+                            &source,
+                            &settings,
+                            ttml_budget.min(1_500),
+                        );
+                    }
+                    if let Some(candidate) = result
+                        .candidate
+                        .filter(|candidate| !candidate.lines.is_empty())
+                    {
+                        local.push(candidate);
+                    }
+                }
+            }
+            let _ = tx.send(local);
+        });
+    }
+    drop(tx);
+    let mut candidates = Vec::new();
+    for _ in 0..total_workers {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             break;
         }
-        let timeout_ms = settings.request_timeout_ms.min(remaining_ms).max(1);
-        if let Ok(Some(result)) =
-            providers::fetch(source, request, timeout_ms, &settings.format_order)
-        {
-            append_ttml_alternative(
-                &mut candidates,
-                &result.platform_track_ids,
-                source,
-                settings,
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .min(u128::from(settings.request_timeout_ms)) as u64,
-            );
-            if let Some(candidate) = result
-                .candidate
-                .filter(|candidate| !candidate.lines.is_empty())
-            {
-                candidates.push(candidate);
-            }
+        match rx.recv_timeout(remaining) {
+            Ok(mut local) => candidates.append(&mut local),
+            Err(_) => break,
         }
     }
 
