@@ -35,28 +35,28 @@ label_i18n = { "zh-CN" = "来源偏好", en = "Source preference" }
 description_i18n = { "zh-CN" = "选择优先尝试的在线来源，或按已配置的来源顺序搜索。仅本地歌词会停用所有在线请求。", en = "Choose the online provider to try first, or use the configured provider order. Local-only mode disables all online requests." }
 [[settings_schema.options]]
 value = "auto"
-label = "Smart selection"
-label_i18n = { "zh-CN" = "智能选择", en = "Smart selection" }
+label = "Smart select"
+label_i18n = { "zh-CN" = "智能选择", en = "Smart select" }
 surfaces = ["player_menu"]
 [[settings_schema.options]]
 value = "qqmusic"
-label = "Prefer QQ Music (QM)"
-label_i18n = { "zh-CN" = "优先 QQ 音乐 (QM)", en = "Prefer QQ Music (QM)" }
+label = "Prefer QM"
+label_i18n = { "zh-CN" = "优先 QM", en = "Prefer QM" }
 surfaces = ["player_menu", "search_filter"]
 [[settings_schema.options]]
 value = "kugou"
-label = "Prefer Kugou (KG)"
-label_i18n = { "zh-CN" = "优先酷狗 (KG)", en = "Prefer Kugou (KG)" }
+label = "Prefer KG"
+label_i18n = { "zh-CN" = "优先 KG", en = "Prefer KG" }
 surfaces = ["player_menu", "search_filter"]
 [[settings_schema.options]]
 value = "netease"
-label = "Prefer NetEase Cloud Music (NCM)"
-label_i18n = { "zh-CN" = "优先网易云 (NCM)", en = "Prefer NetEase Cloud Music (NCM)" }
+label = "Prefer NCM"
+label_i18n = { "zh-CN" = "优先 NCM", en = "Prefer NCM" }
 surfaces = ["player_menu", "search_filter"]
 [[settings_schema.options]]
 value = "local_only"
-label = "Local lyrics only"
-label_i18n = { "zh-CN" = "仅使用本地歌词", en = "Local lyrics only" }
+label = "Local only"
+label_i18n = { "zh-CN" = "跟随自身", en = "Local only" }
 surfaces = ["player_menu"]
 
 [[settings_schema]]
