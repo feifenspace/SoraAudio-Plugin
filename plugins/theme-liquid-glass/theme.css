@@ -3540,3 +3540,45 @@ select option { color: #f5f3ef; background-color: #222120; padding: 8px; }
 .full-player-apple-slider:hover .apple-slider-track,
 .full-player-apple-slider[data-hovered="true"] .apple-slider-track,
 .full-player-apple-slider[data-dragging="true"] .apple-slider-track { height: 4px; }
+
+/* Quiet edge reflections for the floating dock and reusable glass surfaces. */
+.transport.sense-player-bar[data-layout="floating"] {
+  border-color: color-mix(in srgb, var(--border-strong) 68%, white 24%);
+  background: linear-gradient(180deg, rgba(255,255,255,.16), rgba(255,255,255,.035) 22%, transparent 58%) padding-box,
+    linear-gradient(var(--glass-base), var(--glass-base)) padding-box,
+    var(--glass-rim) border-box;
+  -webkit-backdrop-filter: blur(17px) saturate(156%) brightness(1.045);
+  backdrop-filter: blur(17px) saturate(156%) brightness(1.045);
+  box-shadow: 0 14px 38px rgba(0,0,0,.30), inset 0 1px 0 rgba(255,255,255,.30),
+    inset 0 0 0 1px rgba(255,255,255,.055), inset 0 -1px 0 rgba(255,255,255,.10);
+}
+.transport-more-menu.lg-glass,
+.zone-volume-popover,
+.song-context-portal {
+  border-color: color-mix(in srgb, var(--border-strong) 72%, white 20%);
+  background-image: linear-gradient(180deg, rgba(255,255,255,.12), rgba(255,255,255,.025) 23%, transparent 52%);
+  -webkit-backdrop-filter: blur(21px) saturate(154%) brightness(1.035);
+  backdrop-filter: blur(21px) saturate(154%) brightness(1.035);
+  box-shadow: 0 18px 46px rgba(0,0,0,.34), inset 0 1px 0 rgba(255,255,255,.27),
+    inset 0 0 0 1px rgba(255,255,255,.055), inset 0 -1px 0 rgba(255,255,255,.09);
+}
+.settings-card,
+.dialog-panel {
+  border-color: color-mix(in srgb, var(--border-strong) 70%, white 18%);
+  background-color: color-mix(in srgb, var(--bg-surface) 91%, transparent);
+  background-image: linear-gradient(180deg, rgba(255,255,255,.085), rgba(255,255,255,.018) 18%, transparent 45%);
+  -webkit-backdrop-filter: blur(16px) saturate(145%) brightness(1.035);
+  backdrop-filter: blur(16px) saturate(145%) brightness(1.035);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.24), inset 0 0 0 1px rgba(255,255,255,.045),
+    inset 0 -1px 0 rgba(255,255,255,.07);
+}
+.transport-play-button,
+.transport-more-menu button,
+.zone-volume-popover button,
+.song-context-portal button,
+button.lg-glass {
+  -webkit-backdrop-filter: saturate(145%) brightness(1.045);
+  backdrop-filter: saturate(145%) brightness(1.045);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.24), inset 0 0 0 1px rgba(255,255,255,.045);
+  font-size: max(11px, var(--font-size-meta, 12px));
+}

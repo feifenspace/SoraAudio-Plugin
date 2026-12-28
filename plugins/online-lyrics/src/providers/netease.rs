@@ -8,15 +8,15 @@ const USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36";
 
 pub fn search_candidates(keyword: &str, timeout: u64) -> Vec<SongCandidate> {
-    let Ok(resp) = super::client(timeout)
-        .get("https://music.163.com/api/search/get/web")
-        .set("Referer", REFERER)
-        .set("User-Agent", USER_AGENT)
-        .query("s", keyword)
-        .query("type", "1")
-        .query("limit", "10")
-        .call()
-    else {
+    let Ok(resp) = super::call_with_rebuild(timeout, |client| {
+        client
+            .get("https://music.163.com/api/search/get/web")
+            .set("Referer", REFERER)
+            .set("User-Agent", USER_AGENT)
+            .query("s", keyword)
+            .query("type", "1")
+            .query("limit", "10")
+    }) else {
         return Vec::new();
     };
     let Ok(v) = resp.into_json::<serde_json::Value>() else {
@@ -62,19 +62,19 @@ pub fn fetch_by_id(
     timeout: u64,
     format_order: &[String],
 ) -> Result<Option<LyricsCandidate>, String> {
-    let Ok(resp) = super::client(timeout)
-        .get("https://music.163.com/api/song/lyric")
-        .set("Referer", REFERER)
-        .set("User-Agent", USER_AGENT)
-        .query("id", id)
-        .query("lv", "1")
-        .query("tv", "1")
-        .query("yv", "1")
-        .query("rv", "1")
-        .query("ytv", "1")
-        .query("yrv", "1")
-        .call()
-    else {
+    let Ok(resp) = super::call_with_rebuild(timeout, |client| {
+        client
+            .get("https://music.163.com/api/song/lyric")
+            .set("Referer", REFERER)
+            .set("User-Agent", USER_AGENT)
+            .query("id", id)
+            .query("lv", "1")
+            .query("tv", "1")
+            .query("yv", "1")
+            .query("rv", "1")
+            .query("ytv", "1")
+            .query("yrv", "1")
+    }) else {
         return Ok(None);
     };
     let Ok(value) = resp.into_json::<serde_json::Value>() else {

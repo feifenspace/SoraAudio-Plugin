@@ -5,14 +5,13 @@ use crate::{
 use std::io::Read;
 
 pub fn search_candidates(keyword: &str, timeout: u64) -> Vec<SongCandidate> {
-    let c = super::client(timeout);
     let mut out = Vec::new();
-    if let Ok(resp) = c
-        .get("https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg")
-        .set("Referer", "https://y.y.qq.com/")
-        .query("key", keyword)
-        .call()
-    {
+    if let Ok(resp) = super::call_with_rebuild(timeout, |client| {
+        client
+            .get("https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg")
+            .set("Referer", "https://y.y.qq.com/")
+            .query("key", keyword)
+    }) {
         if let Ok(v) = resp.into_json::<serde_json::Value>() {
             for s in v
                 .pointer("/data/song/itemlist")
@@ -52,15 +51,15 @@ pub fn search_candidates(keyword: &str, timeout: u64) -> Vec<SongCandidate> {
         }
     }
     if out.len() < 3 {
-        if let Ok(resp) = c
-            .get("https://c.y.qq.com/soso/fcgi-bin/client_search_cp")
-            .set("Referer", "https://y.y.qq.com/")
-            .query("w", keyword)
-            .query("format", "json")
-            .query("p", "1")
-            .query("n", "10")
-            .call()
-        {
+        if let Ok(resp) = super::call_with_rebuild(timeout, |client| {
+            client
+                .get("https://c.y.qq.com/soso/fcgi-bin/client_search_cp")
+                .set("Referer", "https://y.y.qq.com/")
+                .query("w", keyword)
+                .query("format", "json")
+                .query("p", "1")
+                .query("n", "10")
+        }) {
             if let Ok(v) = resp.into_json::<serde_json::Value>() {
                 for s in v
                     .pointer("/data/song/list")
@@ -112,18 +111,17 @@ pub fn fetch_by_id(
     timeout: u64,
     format_order: &[String],
 ) -> Result<Option<LyricsCandidate>, String> {
-    let c = super::client(timeout);
     let mid = mid.unwrap_or(id);
     let mut candidates = Vec::new();
-    if let Ok(resp) = c
-        .get("https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg")
-        .set("Referer", "https://y.y.qq.com/")
-        .query("version", "15")
-        .query("miniversion", "82")
-        .query("lrctype", "4")
-        .query("musicid", id)
-        .call()
-    {
+    if let Ok(resp) = super::call_with_rebuild(timeout, |client| {
+        client
+            .get("https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg")
+            .set("Referer", "https://y.y.qq.com/")
+            .query("version", "15")
+            .query("miniversion", "82")
+            .query("lrctype", "4")
+            .query("musicid", id)
+    }) {
         let mut body = String::new();
         if resp.into_reader().read_to_string(&mut body).is_ok() {
             if let Some(hex) = cdata_field(&body, "content") {
@@ -168,14 +166,14 @@ pub fn fetch_by_id(
             }
         }
     }
-    if let Ok(resp) = c
-        .get("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg")
-        .set("Referer", "https://y.y.qq.com/")
-        .query("songmid", mid)
-        .query("format", "json")
-        .query("n", "1")
-        .call()
-    {
+    if let Ok(resp) = super::call_with_rebuild(timeout, |client| {
+        client
+            .get("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg")
+            .set("Referer", "https://y.y.qq.com/")
+            .query("songmid", mid)
+            .query("format", "json")
+            .query("n", "1")
+    }) {
         let mut body = String::new();
         if resp.into_reader().read_to_string(&mut body).is_ok()
             && let Ok(value) = serde_json::from_str::<serde_json::Value>(&body)

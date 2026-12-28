@@ -8,17 +8,21 @@ pub fn search_candidates(
     duration_ms: Option<u64>,
     timeout: u64,
 ) -> Vec<SongCandidate> {
-    let c = super::client(timeout);
     let fetch = |with_duration: bool| -> Option<serde_json::Value> {
-        let mut req = c
-            .get("https://lyrics.kugou.com/search?ver=1&man=yes&client=pc")
-            .query("keyword", keyword);
-        if with_duration {
-            if let Some(d) = duration_ms {
-                req = req.query("duration", &d.to_string());
+        super::call_with_rebuild(timeout, |client| {
+            let mut req = client
+                .get("https://lyrics.kugou.com/search?ver=1&man=yes&client=pc")
+                .query("keyword", keyword);
+            if with_duration {
+                if let Some(d) = duration_ms {
+                    req = req.query("duration", &d.to_string());
+                }
             }
-        }
-        req.call().ok()?.into_json().ok()
+            req
+        })
+        .ok()?
+        .into_json()
+        .ok()
     };
     let Some(mut v) = fetch(true) else {
         return Vec::new();
@@ -80,12 +84,12 @@ pub fn fetch_by_id(
     r: &LyricsSearchRequest,
     timeout: u64,
 ) -> Result<Option<LyricsCandidate>, String> {
-    let Ok(resp) = super::client(timeout)
-        .get("https://lyrics.kugou.com/download?ver=1&client=pc&fmt=krc&charset=utf8")
-        .query("id", id)
-        .query("accesskey", accesskey)
-        .call()
-    else {
+    let Ok(resp) = super::call_with_rebuild(timeout, |client| {
+        client
+            .get("https://lyrics.kugou.com/download?ver=1&client=pc&fmt=krc&charset=utf8")
+            .query("id", id)
+            .query("accesskey", accesskey)
+    }) else {
         return Ok(None);
     };
     let Ok(v) = resp.into_json::<serde_json::Value>() else {

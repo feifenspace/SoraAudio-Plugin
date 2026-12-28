@@ -3,19 +3,23 @@ use crate::{
     types::{LyricsCandidate, LyricsSearchRequest},
 };
 pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCandidate>, String> {
-    let c = super::client(timeout);
     let base = "https://lrclib.net/api";
-    let mut exact = c.get(&format!("{base}/get")).query("track_name", &r.title);
-    for a in &r.artists {
-        exact = exact.query("artist_name", a);
-    }
-    if let Some(x) = &r.album {
-        exact = exact.query("album_name", x);
-    }
-    if let Some(x) = r.duration_ms {
-        exact = exact.query("duration", &(x / 1000).to_string());
-    }
-    if let Ok(resp) = exact.call() {
+    let exact = super::call_with_rebuild(timeout, |client| {
+        let mut exact = client
+            .get(&format!("{base}/get"))
+            .query("track_name", &r.title);
+        for artist in &r.artists {
+            exact = exact.query("artist_name", artist);
+        }
+        if let Some(album) = &r.album {
+            exact = exact.query("album_name", album);
+        }
+        if let Some(duration_ms) = r.duration_ms {
+            exact = exact.query("duration", &(duration_ms / 1000).to_string());
+        }
+        exact
+    });
+    if let Ok(resp) = exact {
         if let Ok(v) = resp.into_json::<serde_json::Value>() {
             let synced = v
                 .get("syncedLyrics")
@@ -37,13 +41,15 @@ pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCand
             }
         }
     }
-    let mut req = c
-        .get(&format!("{base}/search"))
-        .query("track_name", &r.title);
-    if let Some(artist) = r.artists.first().filter(|a| !a.trim().is_empty()) {
-        req = req.query("artist_name", artist);
-    }
-    let Ok(resp) = req.call() else {
+    let Ok(resp) = super::call_with_rebuild(timeout, |client| {
+        let mut req = client
+            .get(&format!("{base}/search"))
+            .query("track_name", &r.title);
+        if let Some(artist) = r.artists.first().filter(|artist| !artist.trim().is_empty()) {
+            req = req.query("artist_name", artist);
+        }
+        req
+    }) else {
         return Ok(None);
     };
     let Ok(v) = resp.into_json::<Vec<serde_json::Value>>() else {

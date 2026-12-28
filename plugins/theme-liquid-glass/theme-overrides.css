@@ -32,3 +32,22 @@ body, button, input, select, textarea { font-family: var(--font-ui, var(--font-f
 [data-reduce-motion="true"] *,
 [data-reduce-motion="true"] *::before,
 [data-reduce-motion="true"] *::after { scroll-behavior: auto !important; animation-delay: 0ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-delay: 0ms !important; transition-duration: .01ms !important; }
+
+[data-theme="light"] .transport.sense-player-bar[data-layout="floating"],
+[data-theme="light"] .transport-more-menu.lg-glass,
+[data-theme="light"] .zone-volume-popover,
+[data-theme="light"] .song-context-portal,
+[data-theme="light"] .settings-card,
+[data-theme="light"] .dialog-panel {
+  border-color: rgba(72, 78, 90, .19);
+  background-image: linear-gradient(180deg, rgba(255,255,255,.68), rgba(255,255,255,.16) 20%, transparent 52%);
+  box-shadow: 0 14px 36px rgba(21, 27, 36, .13), inset 0 1px 0 rgba(255,255,255,.82),
+    inset 0 0 0 1px rgba(255,255,255,.36), inset 0 -1px 0 rgba(50,60,70,.06);
+}
+[data-theme="light"] .transport-play-button,
+[data-theme="light"] .transport-more-menu button,
+[data-theme="light"] .zone-volume-popover button,
+[data-theme="light"] .song-context-portal button,
+[data-theme="light"] button.lg-glass {
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.78), inset 0 0 0 1px rgba(60,70,80,.055);
+}

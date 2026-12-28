@@ -8,7 +8,7 @@ pub fn fetch_by_id(
     timeout_ms: u64,
 ) -> Option<LyricsCandidate> {
     let url = build_url(template, platform, id)?;
-    let response = super::client(timeout_ms).get(&url).call().ok()?;
+    let response = super::call_with_rebuild(timeout_ms, |client| client.get(&url)).ok()?;
     let body = response.into_string().ok()?;
     let ttml = extract_ttml(&body)?;
     let lines = crate::parser::parse_ttml(&ttml);
