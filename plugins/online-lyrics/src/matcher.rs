@@ -63,6 +63,52 @@ fn tokens(s: &str) -> HashSet<String> {
     }
     set
 }
+fn normalize_artist(s: &str) -> String {
+    let lower = to_simplified(s).to_lowercase();
+    let mut out = String::new();
+    for c in lower.chars() {
+        if c.is_alphanumeric() || c.is_whitespace() {
+            out.push(c)
+        } else {
+            out.push(' ')
+        }
+    }
+    let mut v = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    for cut in [" feat ", " featuring "] {
+        if let Some(i) = v.find(cut) {
+            v.truncate(i)
+        }
+    }
+    v
+}
+
+fn artist_tokens(s: &str) -> HashSet<String> {
+    let norm = normalize_artist(s);
+    let mut set = HashSet::new();
+    for word in norm.split_whitespace() {
+        if word.chars().any(is_cjk) {
+            let chars: Vec<char> = word.chars().collect();
+            for ch in &chars {
+                set.insert(ch.to_string());
+            }
+            for win in chars.windows(2) {
+                set.insert(win.iter().collect());
+            }
+        } else {
+            set.insert(word.to_owned());
+        }
+    }
+    set
+}
+
+fn has_cjk_token(set: &HashSet<String>) -> bool {
+    set.iter().any(|t| t.chars().any(is_cjk))
+}
+
+fn has_latin_token(set: &HashSet<String>) -> bool {
+    set.iter().any(|t| t.chars().any(|c| c.is_ascii_alphabetic()))
+}
+
 pub fn score(
     req: &LyricsSearchRequest,
     title: &str,
@@ -77,19 +123,22 @@ pub fn score(
     } else {
         2.0 * a.intersection(&b).count() as f64 / (a.len() + b.len()) as f64
     };
-    let ra: HashSet<String> = req.artists.iter().flat_map(|x| tokens(x)).collect();
-    let ca: HashSet<String> = artists.iter().flat_map(|x| tokens(x)).collect();
+    let ra: HashSet<String> = req.artists.iter().flat_map(|x| artist_tokens(x)).collect();
+    let ca: HashSet<String> = artists.iter().flat_map(|x| artist_tokens(x)).collect();
     let artist = if ra.is_empty() {
         0.0
     } else {
         ra.intersection(&ca).count() as f64 / ra.len() as f64
     };
     let mut result = title_score * 0.65 + artist * 0.35;
-    // A title-only result with a confident duration match can otherwise reach
-    // 0.85 even when its populated artist field names a different performer.
-    // Keep cross-script metadata searchable, while making an explicit artist
-    // disagreement fail the provider selection threshold.
-    if !ra.is_empty() && !ca.is_empty() && ra.is_disjoint(&ca) {
+    // Penalize explicit same-script artist disagreements (e.g., "周杰伦" vs "晴天",
+    // or "Taylor Swift" vs "Ed Sheeran") so title-only fallbacks don't falsely match.
+    // Do NOT penalize pure cross-script aliases (e.g., "Faye Wong" vs "王菲",
+    // "Leslie Cheung" vs "张国荣"), which are common in Hi-Fi CD rips and rely on
+    // exact title + duration matching.
+    let same_script_disagreement = (has_cjk_token(&ra) && has_cjk_token(&ca))
+        || (has_latin_token(&ra) && has_latin_token(&ca));
+    if !ra.is_empty() && !ca.is_empty() && ra.is_disjoint(&ca) && same_script_disagreement {
         result -= 0.8;
     }
     if req
@@ -242,7 +291,7 @@ mod tests {
         assert_eq!(score(&r, "song", &["one".into()], None, Some(120_000)), 0.0);
     }
     #[test]
-    fn traditional_and_simplified_titles_normalize_but_disjoint_artists_are_penalized() {
+    fn traditional_and_simplified_titles_with_cross_script_artist_still_match() {
         assert_eq!(normalize("胡思亂想"), normalize("胡思乱想"));
         assert_eq!(normalize("但願人長久"), normalize("但愿人长久"));
         let req = LyricsSearchRequest {
@@ -262,13 +311,24 @@ mod tests {
             Some(235_000),
         );
         assert!(
-            sc < 0.35,
-            "a fully disjoint populated artist must be penalized, got {sc}"
+            sc >= 0.80,
+            "cross-script artist alias with exact title+duration should match, got {sc}"
+        );
+        let sc_alias = score(
+            &req,
+            "胡思乱想",
+            &["王菲 (Faye Wong)".into()],
+            Some("胡思乱想"),
+            Some(235_000),
+        );
+        assert!(
+            sc_alias > sc,
+            "parenthesized English artist alias should boost score: {sc_alias} vs {sc}"
         );
     }
 
     #[test]
-    fn rejects_title_and_duration_match_with_a_completely_different_artist() {
+    fn rejects_title_and_duration_match_with_a_completely_different_same_script_artist() {
         let req = LyricsSearchRequest {
             track_id: "wrong-artist".into(),
             title: "晴天".into(),
@@ -278,8 +338,20 @@ mod tests {
             isrc: None,
             preferred_languages: vec![],
         };
-        let score = score(&req, "晴天", &["晴天".into()], None, Some(269_000));
-        assert!(score < 0.35, "wrong-artist fallback scored {score}");
+        let sc = score(&req, "晴天", &["晴天".into()], None, Some(269_000));
+        assert!(sc < 0.35, "wrong-artist fallback scored {sc}");
+
+        let latin_req = LyricsSearchRequest {
+            track_id: "wrong-latin".into(),
+            title: "Hello".into(),
+            artists: vec!["Adele".into()],
+            album: None,
+            duration_ms: Some(295_000),
+            isrc: None,
+            preferred_languages: vec![],
+        };
+        let latin_sc = score(&latin_req, "Hello", &["Lionel Richie".into()], None, Some(295_000));
+        assert!(latin_sc < 0.35, "wrong Latin artist fallback scored {latin_sc}");
     }
 
     #[test]
