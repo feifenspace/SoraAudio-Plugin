@@ -91,6 +91,36 @@ fn sort_manual_candidates(
     });
 }
 
+fn collect_provider_results(
+    rx: &std::sync::mpsc::Receiver<(usize, Vec<LyricsCandidate>)>,
+    total_workers: usize,
+    deadline: Instant,
+    grace: Duration,
+) -> Vec<LyricsCandidate> {
+    let mut candidates = Vec::new();
+    let mut completed_workers = 0;
+    let mut grace_deadline = None;
+    while completed_workers < total_workers {
+        let stop_at = grace_deadline.map_or(deadline, |at: Instant| at.min(deadline));
+        let remaining = stop_at.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok((_source_index, mut local)) => {
+                completed_workers += 1;
+                let has_valid_candidate = local.iter().any(|candidate| !candidate.lines.is_empty());
+                candidates.append(&mut local);
+                if has_valid_candidate && grace_deadline.is_none() {
+                    grace_deadline = Some(Instant::now() + grace);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    candidates
+}
+
 fn request_preference(request: &LyricsSearchRequest) -> Option<&str> {
     request
         .preferred_languages
@@ -142,27 +172,39 @@ fn search(request: &LyricsSearchRequest, settings: &Config) -> LyricsSearchResul
         return LyricsSearchResult { items: Vec::new() };
     }
     let is_manual = request.track_id.starts_with("manual:");
-    if !is_manual
-        && settings.enable_cache
-        && let Some(items) = cache::get(request, settings)
-    {
-        return LyricsSearchResult { items };
-    }
+    let force_refresh = request
+        .preferred_languages
+        .iter()
+        .any(|language| language == "__refresh");
+    let items = cache::get_or_compute(
+        request,
+        settings,
+        is_manual || force_refresh,
+        !is_manual,
+        || search_uncached(request, settings, is_manual),
+    );
+    LyricsSearchResult { items }
+}
 
+fn search_uncached(
+    request: &LyricsSearchRequest,
+    settings: &Config,
+    is_manual: bool,
+) -> Vec<LyricsCandidate> {
     let sources = settings.ordered_sources(request_preference(request));
     if sources.is_empty() {
-        return LyricsSearchResult { items: Vec::new() };
+        return Vec::new();
     }
-    // Query all configured providers in parallel and stop waiting at a hard
-    // wall-clock deadline (well inside the host's 8s RPC timeout) so a slow
-    // international provider (e.g. lrclib / amll) never stalls or drops fast
-    // results from other providers.
-    let total_ms = settings.request_timeout_ms.clamp(1_500, 4_500);
-    let provider_timeout_ms = settings.request_timeout_ms.min(2_500).max(500);
+    // Providers start together. Once a valid lyric candidate arrives, allow
+    // a short window for a preferred or word-timed result, then return without
+    // waiting for unrelated slow providers.
+    const HIT_GRACE: Duration = Duration::from_millis(300);
+    let total_ms = settings.request_timeout_ms.clamp(1_000, 2_500);
+    let provider_timeout_ms = settings.request_timeout_ms.clamp(300, 700);
     let deadline = Instant::now() + Duration::from_millis(total_ms);
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<LyricsCandidate>>();
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<LyricsCandidate>)>();
     let total_workers = sources.len();
-    for source in &sources {
+    for (source_index, source) in sources.iter().enumerate() {
         let tx = tx.clone();
         let source = source.clone();
         let request = request.clone();
@@ -177,41 +219,33 @@ fn search(request: &LyricsSearchRequest, settings: &Config) -> LyricsSearchResul
                 if let Ok(Some(result)) =
                     providers::fetch(&source, &request, timeout_ms, &settings.format_order)
                 {
-                    let ttml_budget = deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_millis() as u64;
-                    if ttml_budget >= 300 {
-                        append_ttml_alternative(
-                            &mut local,
-                            &result.platform_track_ids,
-                            &source,
-                            &settings,
-                            ttml_budget.min(1_500),
-                        );
-                    }
-                    if let Some(candidate) = result
+                    let mut primary = result
                         .candidate
-                        .filter(|candidate| !candidate.lines.is_empty())
-                    {
+                        .filter(|candidate| !candidate.lines.is_empty());
+                    if !primary.as_ref().is_some_and(has_words) {
+                        let ttml_budget = deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis() as u64;
+                        if ttml_budget >= 50 {
+                            append_ttml_alternative(
+                                &mut local,
+                                &result.platform_track_ids,
+                                &source,
+                                &settings,
+                                ttml_budget.min(200),
+                            );
+                        }
+                    }
+                    if let Some(candidate) = primary.take() {
                         local.push(candidate);
                     }
                 }
             }
-            let _ = tx.send(local);
+            let _ = tx.send((source_index, local));
         });
     }
     drop(tx);
-    let mut candidates = Vec::new();
-    for _ in 0..total_workers {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        match rx.recv_timeout(remaining) {
-            Ok(mut local) => candidates.append(&mut local),
-            Err(_) => break,
-        }
-    }
+    let mut candidates = collect_provider_results(&rx, total_workers, deadline, HIT_GRACE);
 
     for candidate in &mut candidates {
         apply_postprocess(candidate, settings);
@@ -224,10 +258,7 @@ fn search(request: &LyricsSearchRequest, settings: &Config) -> LyricsSearchResul
     } else {
         sort_candidates(&mut candidates, settings, &sources);
     }
-    if settings.enable_cache && !is_manual && !candidates.is_empty() {
-        cache::put(request, settings, candidates.clone());
-    }
-    LyricsSearchResult { items: candidates }
+    candidates
 }
 
 fn fetch_candidate(request: &FetchCandidateRequest, settings: &Config) -> Option<LyricsCandidate> {
@@ -542,5 +573,119 @@ mod tests {
         ];
         sort_manual_candidates(&mut items, &settings, &settings.source_order);
         assert_eq!(items[0].lyric_id, "yrc");
+    }
+
+    #[test]
+    fn synced_hit_returns_after_grace_without_waiting_for_slow_providers() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send((0, vec![candidate("fast", "lrc", "qqmusic", false)]))
+            .unwrap();
+        let slow_tx = tx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = slow_tx.send((1, Vec::new()));
+        });
+        drop(tx);
+
+        let started = Instant::now();
+        let found = collect_provider_results(
+            &rx,
+            2,
+            started + Duration::from_secs(2),
+            Duration::from_millis(40),
+        );
+        assert_eq!(found.len(), 1);
+        assert!(started.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    #[ignore = "live provider timing probe"]
+    fn live_provider_timing_probe_for_requested_tracks() {
+        let settings = Config::default();
+        for (title, artist) in [("晴天", "周杰伦"), ("明月夜", "张国荣")] {
+            let request = LyricsSearchRequest {
+                track_id: format!("live:{title}"),
+                title: title.into(),
+                artists: vec![artist.into()],
+                album: None,
+                duration_ms: None,
+                isrc: None,
+                preferred_languages: Vec::new(),
+            };
+            for source in ["qqmusic", "kugou", "netease"] {
+                let search_started = Instant::now();
+                let search_candidates =
+                    providers::search_candidates(source, &format!("{title} {artist}"), None, 500);
+                let search_ms = search_started.elapsed().as_millis();
+                let started = Instant::now();
+                let matched = providers::fetch(source, &request, 900, &settings.format_order)
+                    .ok()
+                    .flatten()
+                    .and_then(|result| result.candidate)
+                    .is_some_and(|candidate| !candidate.lines.is_empty());
+                if !matched {
+                    for candidate in search_candidates.iter().take(3) {
+                        eprintln!(
+                            "  candidate title={} artists={:?} duration_ms={:?} score={:.3}",
+                            candidate.title,
+                            candidate.artists,
+                            candidate.duration_ms,
+                            matcher::score(
+                                &request,
+                                &candidate.title,
+                                &candidate.artists,
+                                candidate.album.as_deref(),
+                                candidate.duration_ms,
+                            )
+                        );
+                    }
+                    if source == "netease" {
+                        let title_only = providers::search_candidates(source, title, None, 500);
+                        eprintln!("  title-only candidate count={}", title_only.len());
+                        for candidate in title_only.iter().take(5) {
+                            eprintln!(
+                                "  title-only title={} artists={:?} score={:.3}",
+                                candidate.title,
+                                candidate.artists,
+                                matcher::score(
+                                    &request,
+                                    &candidate.title,
+                                    &candidate.artists,
+                                    candidate.album.as_deref(),
+                                    candidate.duration_ms,
+                                )
+                            );
+                        }
+                        let alternate = providers::search_candidates(
+                            source,
+                            &format!("{artist} {title}"),
+                            None,
+                            500,
+                        );
+                        eprintln!("  artist-first candidate count={}", alternate.len());
+                        for candidate in alternate.iter().take(5) {
+                            eprintln!(
+                                "  artist-first title={} artists={:?} duration_ms={:?} score={:.3}",
+                                candidate.title,
+                                candidate.artists,
+                                candidate.duration_ms,
+                                matcher::score(
+                                    &request,
+                                    &candidate.title,
+                                    &candidate.artists,
+                                    candidate.album.as_deref(),
+                                    candidate.duration_ms,
+                                )
+                            );
+                        }
+                    }
+                }
+                eprintln!(
+                    "live lyric probe title={title} source={source} candidates={} search_ms={search_ms} matched={matched} fetch_wall_ms={}",
+                    search_candidates.len(),
+                    started.elapsed().as_millis()
+                );
+            }
+        }
     }
 }

@@ -4,7 +4,7 @@ use crate::{
 };
 pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCandidate>, String> {
     let base = "https://lrclib.net/api";
-    let exact = super::call_with_rebuild(timeout, |client| {
+    let exact = super::call_with_rebuild_bounded(timeout, |client| {
         let mut exact = client
             .get(&format!("{base}/get"))
             .query("track_name", &r.title);
@@ -41,7 +41,7 @@ pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCand
             }
         }
     }
-    let Ok(resp) = super::call_with_rebuild(timeout, |client| {
+    let Ok(resp) = super::call_with_rebuild_bounded(timeout, |client| {
         let mut req = client
             .get(&format!("{base}/search"))
             .query("track_name", &r.title);

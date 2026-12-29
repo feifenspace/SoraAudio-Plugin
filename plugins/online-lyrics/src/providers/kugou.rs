@@ -9,7 +9,7 @@ pub fn search_candidates(
     timeout: u64,
 ) -> Vec<SongCandidate> {
     let fetch = |with_duration: bool| -> Option<serde_json::Value> {
-        super::call_with_rebuild(timeout, |client| {
+        super::call_with_rebuild_bounded(timeout, |client| {
             let mut req = client
                 .get("https://lyrics.kugou.com/search?ver=1&man=yes&client=pc")
                 .query("keyword", keyword);
@@ -84,7 +84,7 @@ pub fn fetch_by_id(
     r: &LyricsSearchRequest,
     timeout: u64,
 ) -> Result<Option<LyricsCandidate>, String> {
-    let Ok(resp) = super::call_with_rebuild(timeout, |client| {
+    let Ok(resp) = super::call_with_rebuild_bounded(timeout, |client| {
         client
             .get("https://lyrics.kugou.com/download?ver=1&client=pc&fmt=krc&charset=utf8")
             .query("id", id)
@@ -138,7 +138,9 @@ pub fn fetch_by_id(
 }
 
 pub fn search(r: &LyricsSearchRequest, timeout: u64) -> Result<Option<LyricsCandidate>, String> {
-    match super::search_best_song(r, |q| search_candidates(q, r.duration_ms, timeout)) {
+    match super::search_best_song_for("kugou", r, &mut |q| {
+        search_candidates(q, r.duration_ms, timeout.min(450))
+    }) {
         Some(x) => fetch_by_id(&x.id, x.accesskey.as_deref().unwrap_or(""), r, timeout),
         None => Ok(None),
     }

@@ -85,6 +85,13 @@ pub fn score(
         ra.intersection(&ca).count() as f64 / ra.len() as f64
     };
     let mut result = title_score * 0.65 + artist * 0.35;
+    // A title-only result with a confident duration match can otherwise reach
+    // 0.85 even when its populated artist field names a different performer.
+    // Keep cross-script metadata searchable, while making an explicit artist
+    // disagreement fail the provider selection threshold.
+    if !ra.is_empty() && !ca.is_empty() && ra.is_disjoint(&ca) {
+        result -= 0.8;
+    }
     if req
         .album
         .as_deref()
@@ -235,7 +242,7 @@ mod tests {
         assert_eq!(score(&r, "song", &["one".into()], None, Some(120_000)), 0.0);
     }
     #[test]
-    fn traditional_and_simplified_chinese_match_identically() {
+    fn traditional_and_simplified_titles_normalize_but_disjoint_artists_are_penalized() {
         assert_eq!(normalize("胡思亂想"), normalize("胡思乱想"));
         assert_eq!(normalize("但願人長久"), normalize("但愿人长久"));
         let req = LyricsSearchRequest {
@@ -247,8 +254,32 @@ mod tests {
             isrc: None,
             preferred_languages: vec![],
         };
-        let sc = score(&req, "胡思乱想", &["王菲".into()], Some("胡思乱想"), Some(235_000));
-        assert!(sc >= 0.80, "expected strong match score, got {sc}");
+        let sc = score(
+            &req,
+            "胡思乱想",
+            &["王菲".into()],
+            Some("胡思乱想"),
+            Some(235_000),
+        );
+        assert!(
+            sc < 0.35,
+            "a fully disjoint populated artist must be penalized, got {sc}"
+        );
+    }
+
+    #[test]
+    fn rejects_title_and_duration_match_with_a_completely_different_artist() {
+        let req = LyricsSearchRequest {
+            track_id: "wrong-artist".into(),
+            title: "晴天".into(),
+            artists: vec!["周杰伦".into()],
+            album: None,
+            duration_ms: Some(269_000),
+            isrc: None,
+            preferred_languages: vec![],
+        };
+        let score = score(&req, "晴天", &["晴天".into()], None, Some(269_000));
+        assert!(score < 0.35, "wrong-artist fallback scored {score}");
     }
 
     #[test]

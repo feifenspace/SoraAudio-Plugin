@@ -8,7 +8,7 @@ const USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36";
 
 pub fn search_candidates(keyword: &str, timeout: u64) -> Vec<SongCandidate> {
-    let Ok(resp) = super::call_with_rebuild(timeout, |client| {
+    let Ok(resp) = super::call_with_rebuild_bounded(timeout, |client| {
         client
             .get("https://music.163.com/api/search/get/web")
             .set("Referer", REFERER)
@@ -62,7 +62,7 @@ pub fn fetch_by_id(
     timeout: u64,
     format_order: &[String],
 ) -> Result<Option<LyricsCandidate>, String> {
-    let Ok(resp) = super::call_with_rebuild(timeout, |client| {
+    let Ok(resp) = super::call_with_rebuild_bounded(timeout, |client| {
         client
             .get("https://music.163.com/api/song/lyric")
             .set("Referer", REFERER)

@@ -75,6 +75,17 @@ pub fn search_best_song<F>(r: &LyricsSearchRequest, mut fetch_fn: F) -> Option<S
 where
     F: FnMut(&str) -> Vec<SongCandidate>,
 {
+    search_best_song_for("", r, &mut fetch_fn)
+}
+
+pub fn search_best_song_for<F>(
+    platform: &str,
+    r: &LyricsSearchRequest,
+    fetch_fn: &mut F,
+) -> Option<SongCandidate>
+where
+    F: FnMut(&str) -> Vec<SongCandidate>,
+{
     let title = crate::matcher::to_simplified(r.title.trim());
     if title.is_empty() {
         return None;
@@ -84,23 +95,30 @@ where
         .first()
         .map(|a| crate::matcher::to_simplified(a.trim()))
         .filter(|a| !a.is_empty());
-    let primary_query = match &artist {
-        Some(a) => format!("{title} {a}"),
-        None => title.clone(),
+    let queries = match (&artist, platform) {
+        (Some(a), "kugou") => vec![format!("{a} {title}"), format!("{title} {a}")],
+        (Some(a), _) => vec![format!("{title} {a}")],
+        (None, _) => vec![title.clone()],
     };
     let mut best: Option<SongCandidate> = None;
     let mut best_score = 0.35;
-    for candidate in fetch_fn(&primary_query) {
-        let sc = crate::matcher::score(
-            r,
-            &candidate.title,
-            &candidate.artists,
-            candidate.album.as_deref(),
-            candidate.duration_ms,
-        );
-        if sc > best_score {
-            best_score = sc;
-            best = Some(candidate);
+    let mut seen = std::collections::HashSet::new();
+    for query in &queries {
+        for candidate in fetch_fn(query) {
+            if !seen.insert(candidate.id.clone()) {
+                continue;
+            }
+            let sc = crate::matcher::score(
+                r,
+                &candidate.title,
+                &candidate.artists,
+                candidate.album.as_deref(),
+                candidate.duration_ms,
+            );
+            if sc > best_score {
+                best_score = sc;
+                best = Some(candidate);
+            }
         }
     }
     // Fallback to simplified title-only search when artist tags use a different script
@@ -109,6 +127,9 @@ where
     if artist.is_some() && best_score < 0.55 {
         let mut fallback_score = best_score.max(0.60);
         for candidate in fetch_fn(&title) {
+            if !seen.insert(candidate.id.clone()) {
+                continue;
+            }
             let sc = crate::matcher::score(
                 r,
                 &candidate.title,
@@ -193,6 +214,17 @@ where
     build_request(&client(timeout)).call()
 }
 
+/// Retry once while keeping the combined transport budget within `timeout`.
+pub fn call_with_rebuild_bounded<F>(
+    timeout: u64,
+    build_request: F,
+) -> Result<ureq::Response, ureq::Error>
+where
+    F: Fn(&ureq::Agent) -> ureq::Request,
+{
+    call_with_rebuild(timeout.div_ceil(2).max(1), build_request)
+}
+
 pub fn sanitize_error(err: &str) -> String {
     let mut remaining = err;
     let mut sanitized = String::with_capacity(err.len());
@@ -236,7 +268,38 @@ fn next_url_start(text: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{call_with_rebuild, sanitize_error, shared_client};
+    use crate::types::LyricsSearchRequest;
     use std::sync::Arc;
+
+    #[test]
+    fn kugou_search_tries_artist_then_title_and_merges_deduplicated_candidates() {
+        let request = LyricsSearchRequest {
+            track_id: "kugou-order".into(),
+            title: "晴天".into(),
+            artists: vec!["周杰伦".into()],
+            album: None,
+            duration_ms: Some(269_000),
+            isrc: None,
+            preferred_languages: Vec::new(),
+        };
+        let mut queries = Vec::new();
+        let selected = super::search_best_song_for("kugou", &request, &mut |query| {
+            queries.push(query.to_owned());
+            let candidate = crate::types::SongCandidate {
+                platform: "kugou".into(),
+                id: "accurate".into(),
+                mid: None,
+                accesskey: Some("key".into()),
+                title: "晴天".into(),
+                artists: vec!["周杰伦".into()],
+                album: None,
+                duration_ms: Some(269_635),
+            };
+            vec![candidate]
+        });
+        assert_eq!(queries, ["周杰伦 晴天", "晴天 周杰伦"]);
+        assert_eq!(selected.unwrap().id, "accurate");
+    }
 
     #[test]
     fn clients_with_the_same_timeout_share_an_agent_pool() {
