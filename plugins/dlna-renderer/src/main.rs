@@ -123,10 +123,126 @@ struct PollState {
     queued_next_url: Option<String>,
     queued_next_sample_rate_hz: Option<u32>,
     sample_rate_hz: u32,
+    stable_next_uri: Option<String>,
+    stable_next_uri_polls: u8,
+    last_position_uri: Option<String>,
+    last_position_ms: Option<u64>,
+    last_position_duration_ms: Option<u64>,
+    failed_epoch: Option<u64>,
 }
 
 fn gapless_uri_matches(track_uri: Option<&str>, queued_next_url: Option<&str>) -> bool {
     matches!((track_uri, queued_next_url), (Some(uri), Some(queued)) if uri == queued)
+}
+
+#[derive(Default)]
+struct ReporterEpochState {
+    epoch: std::sync::atomic::AtomicU64,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl ReporterEpochState {
+    fn new(epoch: u64) -> Self {
+        Self {
+            epoch: std::sync::atomic::AtomicU64::new(epoch),
+            generation: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn update(&self, epoch: u64) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.epoch.store(epoch, Ordering::SeqCst);
+    }
+}
+
+#[derive(Default)]
+struct ReporterObservation {
+    seen_playing: bool,
+    consecutive_stopped: u8,
+}
+
+impl ReporterObservation {
+    fn observe(
+        &mut self,
+        transport_state: Option<&str>,
+        active_uri_matches: bool,
+        failed: bool,
+    ) -> bool {
+        if transport_state == Some("PLAYING") && active_uri_matches && !failed {
+            self.seen_playing = true;
+            self.consecutive_stopped = 0;
+            return false;
+        }
+        if matches!(transport_state, Some("PAUSED_PLAYBACK" | "TRANSITIONING")) {
+            self.consecutive_stopped = 0;
+            return false;
+        }
+        if !active_uri_matches || failed {
+            self.consecutive_stopped = 0;
+            return false;
+        }
+        if self.seen_playing
+            && matches!(transport_state, Some("STOPPED" | "NO_MEDIA_PRESENT"))
+        {
+            self.consecutive_stopped = self.consecutive_stopped.saturating_add(1);
+            return self.consecutive_stopped >= 2;
+        }
+        if matches!(transport_state, Some("STOPPED" | "NO_MEDIA_PRESENT")) {
+            self.consecutive_stopped = 0;
+        }
+        false
+    }
+}
+
+fn observe_gapless_transition(
+    state: &mut PollState,
+    transport_state: Option<&str>,
+    position: &soap::PositionInfo,
+) -> Option<(String, u32)> {
+    let track_uri = position.track_uri.as_deref();
+    let is_playing_next = transport_state == Some("PLAYING")
+        && gapless_uri_matches(track_uri, state.queued_next_url.as_deref());
+    let previous_near_end = state.last_position_uri.as_deref() == state.active_url.as_deref()
+        && state.last_position_ms.zip(state.last_position_duration_ms).is_some_and(
+            |(previous_ms, duration_ms)| previous_ms >= duration_ms.saturating_sub(5_000),
+        );
+    let position_reset = position.rel_time_ms.is_some_and(|current_ms| {
+        current_ms <= 5_000
+            || (previous_near_end
+                && state
+                    .last_position_ms
+                    .is_some_and(|previous_ms| current_ms.saturating_add(5_000) < previous_ms))
+    });
+
+    let transitioned = if is_playing_next {
+        if state.stable_next_uri.as_deref() == track_uri {
+            state.stable_next_uri_polls = state.stable_next_uri_polls.saturating_add(1);
+        } else {
+            state.stable_next_uri = track_uri.map(str::to_owned);
+            state.stable_next_uri_polls = 1;
+        }
+        if state.stable_next_uri_polls >= 2 && position_reset {
+            let uri = track_uri.expect("matching queued URI must be present").to_owned();
+            state.active_url = Some(uri.clone());
+            state.queued_next_url = None;
+            state.sample_rate_hz = state
+                .queued_next_sample_rate_hz
+                .take()
+                .unwrap_or(state.sample_rate_hz);
+            Some((uri, state.sample_rate_hz))
+        } else {
+            None
+        }
+    } else {
+        state.stable_next_uri = None;
+        state.stable_next_uri_polls = 0;
+        None
+    };
+
+    state.last_position_uri = position.track_uri.clone();
+    state.last_position_ms = position.rel_time_ms;
+    state.last_position_duration_ms = position.track_duration_ms;
+    transitioned
 }
 
 fn start_reporter(
@@ -138,45 +254,63 @@ fn start_reporter(
     service_type: String,
     poll_state: Arc<Mutex<PollState>>,
     slot: &mut Option<Arc<AtomicBool>>,
-) {
+) -> Arc<ReporterEpochState> {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
+    let reporter_epoch = Arc::new(ReporterEpochState::new(playback_epoch));
+    let thread_epoch = Arc::clone(&reporter_epoch);
     std::thread::spawn(move || {
-        let mut observed_playing = false;
-        let mut stopped_streak = 0u8;
+        let mut observation = ReporterObservation::default();
+        let mut observed_generation = thread_epoch.generation.load(Ordering::SeqCst);
         while !flag.load(Ordering::Acquire) {
-            let state = soap::get_transport_state_with_service(&url, &service_type)
+            let generation_before = thread_epoch.generation.load(Ordering::SeqCst);
+            if generation_before != observed_generation {
+                observed_generation = generation_before;
+                observation = ReporterObservation::default();
+                if let Ok(mut state) = poll_state.lock() {
+                    state.stable_next_uri = None;
+                    state.stable_next_uri_polls = 0;
+                    state.last_position_uri = None;
+                    state.last_position_ms = None;
+                    state.last_position_duration_ms = None;
+                }
+            }
+            let transport_state = soap::get_transport_state_with_service(&url, &service_type)
                 .ok()
                 .flatten();
             let position = soap::get_position_info_with_service(&url, &service_type)
                 .ok()
                 .unwrap_or_default();
-            let transitioned = {
+            let generation_after = thread_epoch.generation.load(Ordering::SeqCst);
+            if generation_after != generation_before {
+                observed_generation = generation_after;
+                observation = ReporterObservation::default();
+                std::thread::sleep(Duration::from_millis(400));
+                continue;
+            }
+            let current_epoch = thread_epoch.epoch.load(Ordering::SeqCst);
+            let (transitioned, active_uri_matches, failed_epoch) = {
                 let mut state = poll_state.lock().unwrap();
-                if gapless_uri_matches(
-                    position.track_uri.as_deref(),
-                    state.queued_next_url.as_deref(),
-                ) {
-                    let uri = position.track_uri.clone().unwrap();
-                    state.active_url = Some(uri.clone());
-                    state.queued_next_url = None;
-                    state.sample_rate_hz = state
-                        .queued_next_sample_rate_hz
-                        .take()
-                        .unwrap_or(state.sample_rate_hz);
-                    Some((uri, state.sample_rate_hz))
-                } else {
+                let failed_epoch = state.failed_epoch;
+                let transitioned = if failed_epoch == Some(current_epoch) {
                     None
-                }
+                } else {
+                    observe_gapless_transition(&mut state, transport_state.as_deref(), &position)
+                };
+                let active_uri_matches = position.track_uri.as_deref() == state.active_url.as_deref();
+                (transitioned, active_uri_matches, failed_epoch)
             };
             if let Some((uri, _)) = transitioned.as_ref() {
-                observed_playing = true;
-                stopped_streak = 0;
-                let _ = sender.send(json!({"jsonrpc":"2.0","method":"output.gapless_transitioned","params":{"device_id":device_id,"playback_epoch":playback_epoch,"source_url":uri}}));
+                if thread_epoch.generation.load(Ordering::SeqCst) == generation_before {
+                    let _ = sender.send(json!({"jsonrpc":"2.0","method":"output.gapless_transitioned","params":{"device_id":device_id,"playback_epoch":current_epoch,"source_url":uri}}));
+                }
             }
-            if state.as_deref() == Some("PLAYING") {
-                observed_playing = true;
-                stopped_streak = 0;
+            let ended = observation.observe(
+                transport_state.as_deref(),
+                active_uri_matches,
+                failed_epoch == Some(current_epoch),
+            );
+            if transport_state.as_deref() == Some("PLAYING") && active_uri_matches {
                 if transitioned.is_none()
                     && let Some(position_ms) = position.rel_time_ms
                 {
@@ -193,21 +327,17 @@ fn start_reporter(
                         break;
                     }
                 }
-            } else if matches!(state.as_deref(), Some("PAUSED_PLAYBACK" | "TRANSITIONING")) {
-                stopped_streak = 0;
-            } else if observed_playing
-                && matches!(state.as_deref(), Some("STOPPED" | "NO_MEDIA_PRESENT"))
-            {
-                stopped_streak = stopped_streak.saturating_add(1);
-                if stopped_streak >= 2 && !flag.load(Ordering::Acquire) {
-                    let _ = sender.send(ipc::track_ended_notification(&device_id, playback_epoch));
-                    break;
+            } else if ended && !flag.load(Ordering::Acquire) {
+                if thread_epoch.generation.load(Ordering::SeqCst) == generation_before {
+                    let _ = sender.send(ipc::track_ended_notification(&device_id, current_epoch));
                 }
+                break;
             }
             std::thread::sleep(Duration::from_millis(400));
         }
     });
     *slot = Some(stop);
+    reporter_epoch
 }
 
 fn transport_result<F>(
@@ -260,6 +390,7 @@ fn run() -> io::Result<()> {
     let mut active_device_id: Option<String> = None;
     let mut active_pipe_stop: Option<Arc<AtomicBool>> = None;
     let mut active_reporter_stop: Option<Arc<AtomicBool>> = None;
+    let mut active_reporter_epoch: Option<Arc<ReporterEpochState>> = None;
     let mut devices: HashMap<String, ssdp::Device> = HashMap::new();
     let mut missed_scans: HashMap<String, u8> = HashMap::new();
     let poll_state = Arc::new(Mutex::new(PollState::default()));
@@ -306,6 +437,12 @@ fn run() -> io::Result<()> {
                     let mut state = poll_state.lock().unwrap();
                     state.queued_next_url = None;
                     state.queued_next_sample_rate_hz = None;
+                    state.stable_next_uri = None;
+                    state.stable_next_uri_polls = 0;
+                    state.last_position_uri = None;
+                    state.last_position_ms = None;
+                    state.last_position_duration_ms = None;
+                    state.failed_epoch = None;
                 }
                 if let Some(previous_device_id) = active_device_id.as_deref() {
                     if let Some(previous_device) = devices.get(previous_device_id) {
@@ -330,6 +467,7 @@ fn run() -> io::Result<()> {
                 if let Some(stop) = active_reporter_stop.take() {
                     stop.store(true, Ordering::SeqCst);
                 }
+                active_reporter_epoch = None;
                 if let Some(previous) = active_stream.take() {
                     previous.stop();
                 }
@@ -397,7 +535,7 @@ fn run() -> io::Result<()> {
                                     state.active_url = Some(source_url.to_owned());
                                     state.sample_rate_hz = sample_rate_hz;
                                 }
-                                start_reporter(
+                                active_reporter_epoch = Some(start_reporter(
                                     sender.clone(),
                                     device.udn.clone(),
                                     playback_epoch,
@@ -406,7 +544,7 @@ fn run() -> io::Result<()> {
                                     device.avtransport_service_type.clone(),
                                     Arc::clone(&poll_state),
                                     &mut active_reporter_stop,
-                                );
+                                ));
                                 active_device_id = requested_device_id;
                                 json!({ "accepted": true, "stream_url": source_url, "mode": "direct_url" })
                             }
@@ -453,7 +591,31 @@ fn run() -> io::Result<()> {
                         .get("playback_epoch")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    let server = stream_server::StreamServer::start(spec)?;
+                    let disconnect_state = Arc::clone(&poll_state);
+                    let disconnect_sender = sender.clone();
+                    let disconnect_device_id = device.as_ref().map(|device| device.udn.clone());
+                    let server = stream_server::StreamServer::start_with_disconnect(
+                        spec,
+                        move |disconnected_epoch| {
+                            let is_new_disconnect = if let Ok(mut state) = disconnect_state.lock() {
+                                if state.failed_epoch == Some(disconnected_epoch) {
+                                    false
+                                } else {
+                                    state.failed_epoch = Some(disconnected_epoch);
+                                    true
+                                }
+                            } else {
+                                false
+                            };
+                            if is_new_disconnect {
+                                let _ = disconnect_sender.send(ipc::output_error_notification(
+                                    disconnect_device_id.as_deref(),
+                                    disconnected_epoch,
+                                    "DLNA HTTP stream client disconnected before natural stream completion",
+                                ));
+                            }
+                        },
+                    )?;
                     server.set_epoch(playback_epoch);
                     let stop_flag = Arc::new(AtomicBool::new(false));
                     if let Some(pipe_path) = params
@@ -511,7 +673,7 @@ fn run() -> io::Result<()> {
                                 state.active_url = Some(url.clone());
                                 state.sample_rate_hz = spec.sample_rate_hz;
                             }
-                            start_reporter(
+                            active_reporter_epoch = Some(start_reporter(
                                 sender.clone(),
                                 device.udn.clone(),
                                 playback_epoch,
@@ -520,7 +682,7 @@ fn run() -> io::Result<()> {
                                 device.avtransport_service_type.clone(),
                                 Arc::clone(&poll_state),
                                 &mut active_reporter_stop,
-                            );
+                            ));
                             active_stream = Some(server);
                             active_pipe_stop = Some(stop_flag);
                             active_device_id = params
@@ -596,6 +758,8 @@ fn run() -> io::Result<()> {
                             let mut state = poll_state.lock().unwrap();
                             state.queued_next_url =
                                 (!source_url.is_empty()).then(|| source_url.to_owned());
+                            state.stable_next_uri = None;
+                            state.stable_next_uri_polls = 0;
                             state.queued_next_sample_rate_hz = params
                                 .get("sample_rate_hz")
                                 .and_then(Value::as_u64)
@@ -605,6 +769,8 @@ fn run() -> io::Result<()> {
                         Err(error) => {
                             let mut state = poll_state.lock().unwrap();
                             state.queued_next_url = None;
+                            state.stable_next_uri = None;
+                            state.stable_next_uri_polls = 0;
                             state.queued_next_sample_rate_hz = None;
                             json!({"ok":true,"supported":false,"reason":error.to_string()})
                         }
@@ -636,13 +802,20 @@ fn run() -> io::Result<()> {
                     .get("position_ms")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                transport_result(&devices, active_device_id.as_deref(), params, |device| {
+                let result = transport_result(&devices, active_device_id.as_deref(), params, |device| {
                     soap::seek_with_service(
                         &device.avtransport,
                         &device.avtransport_service_type,
                         target,
                     )
-                })
+                });
+                if result.get("accepted").and_then(Value::as_bool) == Some(true)
+                    && let Some(epoch) = params.get("playback_epoch").and_then(Value::as_u64)
+                    && let Some(reporter_epoch) = active_reporter_epoch.as_ref()
+                {
+                    reporter_epoch.update(epoch);
+                }
+                result
             }
             "output.stop" => {
                 {
@@ -666,6 +839,7 @@ fn run() -> io::Result<()> {
                 if let Some(stop) = active_reporter_stop.take() {
                     stop.store(true, Ordering::SeqCst);
                 }
+                active_reporter_epoch = None;
                 if let Some(stop) = active_pipe_stop.take() {
                     stop.store(true, Ordering::SeqCst);
                 }
@@ -788,5 +962,58 @@ mod tests {
             Some("http://x/next")
         ));
         assert!(!gapless_uri_matches(None, Some("http://x/next")));
+    }
+
+    #[test]
+    fn seek_epoch_reset_requires_playing_again_before_track_end() {
+        let epoch = ReporterEpochState::new(12);
+        let mut observation = ReporterObservation::default();
+        assert!(!observation.observe(Some("PLAYING"), true, false));
+        assert!(!observation.observe(Some("STOPPED"), true, false));
+
+        epoch.update(13);
+        assert_eq!(epoch.epoch.load(Ordering::Acquire), 13);
+        observation = ReporterObservation::default();
+        assert!(!observation.observe(Some("STOPPED"), true, false));
+        assert!(!observation.observe(Some("NO_MEDIA_PRESENT"), true, false));
+        assert!(!observation.observe(Some("PLAYING"), true, false));
+        assert!(!observation.observe(Some("STOPPED"), true, false));
+        assert!(observation.observe(Some("STOPPED"), true, false));
+    }
+
+    #[test]
+    fn gapless_handoff_requires_playing_stable_uri_and_position_reset() {
+        let mut state = PollState {
+            active_url: Some("http://x/current".into()),
+            queued_next_url: Some("http://x/next".into()),
+            queued_next_sample_rate_hz: Some(48_000),
+            sample_rate_hz: 44_100,
+            ..PollState::default()
+        };
+        let current_end = soap::PositionInfo {
+            rel_time_ms: Some(58_000),
+            track_duration_ms: Some(60_000),
+            track_uri: Some("http://x/current".into()),
+        };
+        assert!(observe_gapless_transition(&mut state, Some("PLAYING"), &current_end).is_none());
+
+        let next_prebuffer = soap::PositionInfo {
+            rel_time_ms: Some(58_500),
+            track_duration_ms: Some(180_000),
+            track_uri: Some("http://x/next".into()),
+        };
+        assert!(observe_gapless_transition(&mut state, Some("STOPPED"), &next_prebuffer).is_none());
+        assert!(observe_gapless_transition(&mut state, Some("PLAYING"), &next_prebuffer).is_none());
+        assert!(state.queued_next_url.is_some());
+
+        assert!(observe_gapless_transition(&mut state, Some("PLAYING"), &next_prebuffer).is_none());
+        let reset_position = soap::PositionInfo {
+            rel_time_ms: Some(1_200),
+            ..next_prebuffer
+        };
+        let handoff = observe_gapless_transition(&mut state, Some("PLAYING"), &reset_position);
+        assert_eq!(handoff, Some(("http://x/next".into(), 48_000)));
+        assert_eq!(state.active_url.as_deref(), Some("http://x/next"));
+        assert!(state.queued_next_url.is_none());
     }
 }

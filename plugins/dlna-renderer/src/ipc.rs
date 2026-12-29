@@ -179,6 +179,22 @@ pub fn track_ended_notification(device_id: &str, playback_epoch: u64) -> Value {
     })
 }
 
+pub fn output_error_notification(
+    device_id: Option<&str>,
+    playback_epoch: u64,
+    message: &str,
+) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "output.error",
+        "params": {
+            "device_id": device_id,
+            "playback_epoch": playback_epoch,
+            "message": message,
+        }
+    })
+}
+
 pub fn now_monotonic_ns() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -267,5 +283,21 @@ mod tests {
         let (decoded, payload) = read_frame(&mut bytes.as_slice()).unwrap().unwrap();
         assert_eq!(decoded, header);
         assert_eq!(payload, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn output_error_has_epoch_and_message() {
+        assert_eq!(
+            output_error_notification(Some("uuid:device"), 42, "client disconnected"),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "output.error",
+                "params": {
+                    "device_id": "uuid:device",
+                    "playback_epoch": 42,
+                    "message": "client disconnected"
+                }
+            })
+        );
     }
 }

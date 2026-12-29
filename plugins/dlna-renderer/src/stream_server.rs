@@ -58,6 +58,7 @@ pub fn wav_header(data_bytes: u32, spec: AudioSpec) -> [u8; 44] {
 struct QueueState {
     epoch: u64,
     closed: bool,
+    disconnected: bool,
     client_epoch: Option<u64>,
     bytes_queued: usize,
     chunks: VecDeque<Vec<u8>>,
@@ -69,6 +70,7 @@ struct SharedStream {
     shutdown: AtomicBool,
     active_epoch: AtomicU64,
     spec: AudioSpec,
+    on_disconnect: Arc<dyn Fn(u64) + Send + Sync>,
 }
 
 #[derive(Clone)]
@@ -78,7 +80,15 @@ pub struct StreamServer {
 }
 
 impl StreamServer {
+    #[cfg(test)]
     pub fn start(spec: AudioSpec) -> std::io::Result<Self> {
+        Self::start_with_disconnect(spec, |_| {})
+    }
+
+    pub fn start_with_disconnect(
+        spec: AudioSpec,
+        on_disconnect: impl Fn(u64) + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind("0.0.0.0:0")?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
@@ -88,6 +98,7 @@ impl StreamServer {
             state: Mutex::new(QueueState {
                 epoch: 0,
                 closed: false,
+                disconnected: false,
                 client_epoch: None,
                 bytes_queued: 0,
                 chunks: VecDeque::new(),
@@ -96,6 +107,7 @@ impl StreamServer {
             shutdown: AtomicBool::new(false),
             active_epoch: AtomicU64::new(0),
             spec,
+            on_disconnect: Arc::new(on_disconnect),
         });
 
         let accept_shared = Arc::clone(&shared);
@@ -129,6 +141,7 @@ impl StreamServer {
                 state.chunks.clear();
                 state.bytes_queued = 0;
                 state.closed = false;
+                state.disconnected = false;
                 state.client_epoch = None;
                 self.shared.notify.notify_all();
             }
@@ -146,6 +159,7 @@ impl StreamServer {
             while state.bytes_queued.saturating_add(chunk.len()) > MAX_QUEUED_BYTES {
                 if state.epoch != epoch
                     || state.closed
+                    || state.disconnected
                     || self.shared.shutdown.load(Ordering::Acquire)
                     || self.shared.active_epoch.load(Ordering::SeqCst) != epoch
                 {
@@ -162,6 +176,7 @@ impl StreamServer {
             }
             if state.epoch != epoch
                 || state.closed
+                || state.disconnected
                 || self.shared.shutdown.load(Ordering::Acquire)
                 || self.shared.active_epoch.load(Ordering::SeqCst) != epoch
             {
@@ -181,6 +196,15 @@ impl StreamServer {
                 self.shared.notify.notify_all();
             }
         }
+    }
+
+    #[cfg(test)]
+    fn is_disconnected(&self, epoch: u64) -> bool {
+        self.shared
+            .state
+            .lock()
+            .map(|state| state.epoch == epoch && state.disconnected)
+            .unwrap_or(false)
     }
 
     pub fn stop(&self) {
@@ -277,16 +301,17 @@ fn serve_client(mut stream: TcpStream, shared: &SharedStream) {
         state.client_epoch = Some(client_epoch);
     }
     if stream.write_all(headers.as_bytes()).is_err() {
-        release_client(shared, client_epoch);
+        mark_client_disconnected(shared, client_epoch);
         return;
     }
 
     let wav = wav_header(UNKNOWN_WAV_DATA_SIZE, shared.spec);
     if write_chunk(&mut stream, &wav).is_err() {
-        release_client(shared, client_epoch);
+        mark_client_disconnected(shared, client_epoch);
         return;
     }
 
+    let mut disconnected = false;
     loop {
         if shared.shutdown.load(Ordering::Relaxed) {
             break;
@@ -323,14 +348,38 @@ fn serve_client(mut stream: TcpStream, shared: &SharedStream) {
 
         if let Some(chunk) = next_chunk {
             if write_chunk(&mut stream, &chunk).is_err() {
+                mark_client_disconnected(shared, client_epoch);
+                disconnected = true;
                 break;
             }
         }
     }
 
-    let _ = stream.write_all(b"0\r\n\r\n");
-    let _ = stream.flush();
+    if !disconnected
+        && (stream.write_all(b"0\r\n\r\n").is_err() || stream.flush().is_err())
+    {
+        mark_client_disconnected(shared, client_epoch);
+    }
     release_client(shared, client_epoch);
+}
+
+fn mark_client_disconnected(shared: &SharedStream, epoch: u64) {
+    let first_disconnect = if let Ok(mut state) = shared.state.lock()
+        && state.epoch == epoch
+        && state.client_epoch == Some(epoch)
+    {
+        let first = !state.disconnected;
+        state.disconnected = true;
+        state.closed = true;
+        state.client_epoch = None;
+        shared.notify.notify_all();
+        first
+    } else {
+        false
+    };
+    if first_disconnect {
+        (shared.on_disconnect)(epoch);
+    }
 }
 
 fn release_client(shared: &SharedStream, epoch: u64) {
@@ -400,5 +449,30 @@ mod tests {
         assert!(text.contains("RIFF"));
         assert!(text.contains("ABCD"));
         assert!(!text.contains("stale"));
+    }
+
+    #[test]
+    fn client_disconnect_wakes_a_backpressured_producer_with_error_state() {
+        let (disconnect_tx, disconnect_rx) = std::sync::mpsc::channel();
+        let server = StreamServer::start_with_disconnect(AudioSpec::default(), move |epoch| {
+            let _ = disconnect_tx.send(epoch);
+        })
+        .unwrap();
+        server.set_epoch(7);
+        server.shared.state.lock().unwrap().client_epoch = Some(7);
+        assert!(server.push(7, &vec![1; MAX_QUEUED_BYTES]));
+
+        let producer = server.clone();
+        let (push_tx, push_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = push_tx.send(producer.push(7, b"blocked until disconnect"));
+        });
+        thread::sleep(Duration::from_millis(30));
+        mark_client_disconnected(&server.shared, 7);
+
+        assert_eq!(disconnect_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 7);
+        assert!(!push_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        assert!(server.is_disconnected(7));
+        server.stop();
     }
 }

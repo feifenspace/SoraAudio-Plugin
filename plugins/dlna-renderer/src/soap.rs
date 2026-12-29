@@ -311,11 +311,13 @@ pub fn parse_hms_to_ms(value: &str) -> Option<u64> {
 
 pub fn format_ms_to_hms(ms: u64) -> String {
     let total_seconds = ms / 1000;
+    let milliseconds = ms % 1000;
     format!(
-        "{:02}:{:02}:{:02}",
+        "{:02}:{:02}:{:02}.{:03}",
         total_seconds / 3600,
         (total_seconds / 60) % 60,
-        total_seconds % 60
+        total_seconds % 60,
+        milliseconds
     )
 }
 
@@ -428,6 +430,7 @@ pub fn set_next_av_transport_uri_body(next_uri: &str, next_uri_metadata: &str) -
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PositionInfo {
     pub rel_time_ms: Option<u64>,
+    pub track_duration_ms: Option<u64>,
     pub track_uri: Option<String>,
 }
 
@@ -435,6 +438,7 @@ pub fn parse_position_info(xml: &str) -> PositionInfo {
     let track = extract_tag(xml, "TrackURI");
     PositionInfo {
         rel_time_ms: parse_hms_to_ms(&extract_tag(xml, "RelTime")),
+        track_duration_ms: parse_hms_to_ms(&extract_tag(xml, "TrackDuration")),
         track_uri: (!track.is_empty()).then_some(track),
     }
 }
@@ -640,9 +644,10 @@ mod tests {
     #[test]
     fn parses_position_track_uri_and_unescapes_entities() {
         let info = parse_position_info(
-            "<GetPositionInfoResponse><RelTime>00:00:12</RelTime><TrackURI>http://host/a?x=1&amp;y=2</TrackURI></GetPositionInfoResponse>",
+            "<GetPositionInfoResponse><TrackDuration>00:03:01.234</TrackDuration><RelTime>00:00:12</RelTime><TrackURI>http://host/a?x=1&amp;y=2</TrackURI></GetPositionInfoResponse>",
         );
         assert_eq!(info.rel_time_ms, Some(12_000));
+        assert_eq!(info.track_duration_ms, Some(181_234));
         assert_eq!(info.track_uri.as_deref(), Some("http://host/a?x=1&y=2"));
     }
 
@@ -658,10 +663,10 @@ mod tests {
         for milliseconds in [0, 1_234, 62_000, 3_600_500, 86_400_000] {
             assert_eq!(
                 parse_hms_to_ms(&format_ms_to_hms(milliseconds)),
-                Some(milliseconds / 1000 * 1000)
+                Some(milliseconds)
             );
         }
-        assert_eq!(format_ms_to_hms(3_661_000), "01:01:01");
+        assert_eq!(format_ms_to_hms(3_661_234), "01:01:01.234");
     }
 
     #[test]
@@ -728,9 +733,24 @@ mod tests {
             Some(248_000),
         );
         assert!(didl.contains("<upnp:album>A &amp; &lt;B&gt;</upnp:album>"));
-        assert!(didl.contains("duration=\"00:04:08\""));
+        assert!(didl.contains("duration=\"00:04:08.000\""));
         assert!(didl.contains("size=\"1234\""));
         assert!(didl.contains("DLNA.ORG_FLAGS=01700000000000000000000000000000"));
+    }
+
+    #[test]
+    fn didl_duration_preserves_milliseconds_and_omits_unknown_or_zero() {
+        let with_subsecond = didl_lite_full(
+            "Title", "Artist", "", "http://host/track", "audio/wav", None, Some(1_234),
+        );
+        assert!(with_subsecond.contains("duration=\"00:00:01.234\""));
+
+        for duration in [None, Some(0)] {
+            let without_duration = didl_lite_full(
+                "Title", "Artist", "", "http://host/track", "audio/wav", None, duration,
+            );
+            assert!(!without_duration.contains("duration="));
+        }
     }
 
     #[test]
