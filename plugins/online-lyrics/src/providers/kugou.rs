@@ -3,41 +3,7 @@ use crate::{
     types::{LyricsCandidate, LyricsSearchRequest, SongCandidate},
 };
 
-pub fn search_candidates(
-    keyword: &str,
-    duration_ms: Option<u64>,
-    timeout: u64,
-) -> Vec<SongCandidate> {
-    let fetch = |with_duration: bool| -> Option<serde_json::Value> {
-        super::call_with_rebuild_bounded(timeout, |client| {
-            let mut req = client
-                .get("https://lyrics.kugou.com/search?ver=1&man=yes&client=pc")
-                .query("keyword", keyword);
-            if with_duration {
-                if let Some(d) = duration_ms {
-                    req = req.query("duration", &d.to_string());
-                }
-            }
-            req
-        })
-        .ok()?
-        .into_json()
-        .ok()
-    };
-    let Some(mut v) = fetch(true) else {
-        return Vec::new();
-    };
-    let has = |v: &serde_json::Value| {
-        v.get("candidates")
-            .and_then(|x| x.as_array())
-            .or_else(|| v.pointer("/data/info").and_then(|x| x.as_array()))
-            .is_some_and(|a| !a.is_empty())
-    };
-    if !has(&v) && duration_ms.is_some() {
-        if let Some(x) = fetch(false) {
-            v = x;
-        }
-    }
+fn parse_lyric_candidates(v: &serde_json::Value) -> Vec<SongCandidate> {
     v.get("candidates")
         .and_then(|x| x.as_array())
         .or_else(|| v.pointer("/data/info").and_then(|x| x.as_array()))
@@ -76,6 +42,116 @@ pub fn search_candidates(
         })
         .take(10)
         .collect()
+}
+
+fn fetch_lyric_candidates(
+    keyword: &str,
+    hash: Option<&str>,
+    duration_ms: Option<u64>,
+    timeout: u64,
+) -> Vec<SongCandidate> {
+    let fetch = |with_duration: bool| -> Option<serde_json::Value> {
+        super::call_with_rebuild_bounded(timeout, |client| {
+            let mut req = client
+                .get("https://lyrics.kugou.com/search?ver=1&man=yes&client=pc")
+                .query("keyword", keyword);
+            if let Some(h) = hash.filter(|h| !h.is_empty()) {
+                req = req.query("hash", h);
+            }
+            if with_duration {
+                if let Some(d) = duration_ms {
+                    req = req.query("duration", &d.to_string());
+                }
+            }
+            req
+        })
+        .ok()?
+        .into_json()
+        .ok()
+    };
+    let Some(mut v) = fetch(true) else {
+        return Vec::new();
+    };
+    let mut items = parse_lyric_candidates(&v);
+    if items.is_empty() && duration_ms.is_some() {
+        if let Some(x) = fetch(false) {
+            v = x;
+            items = parse_lyric_candidates(&v);
+        }
+    }
+    items
+}
+
+fn search_songs_v3(keyword: &str, timeout: u64) -> Vec<(String, String, Option<u64>)> {
+    let Ok(resp) = super::call_with_rebuild_bounded(timeout.min(1200), |client| {
+        client
+            .get("http://mobilecdn.kugou.com/api/v3/search/song?format=json&page=1&pagesize=3")
+            .query("keyword", keyword)
+    }) else {
+        return Vec::new();
+    };
+    let Ok(v) = resp.into_json::<serde_json::Value>() else {
+        return Vec::new();
+    };
+    v.pointer("/data/info")
+        .and_then(|x| x.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let hash = item
+                .get("hash")
+                .or_else(|| item.get("320hash"))
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            let song = item
+                .get("songname")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim();
+            let singer = item
+                .get("singername")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim();
+            let kw = if singer.is_empty() {
+                song.to_owned()
+            } else {
+                format!("{singer} {song}")
+            };
+            let dur = item
+                .get("duration")
+                .and_then(|x| x.as_u64())
+                .filter(|&d| d > 0)
+                .map(|d| if d < 10_000 { d * 1000 } else { d });
+            Some((hash, kw, dur))
+        })
+        .take(2)
+        .collect()
+}
+
+pub fn search_candidates(
+    keyword: &str,
+    duration_ms: Option<u64>,
+    timeout: u64,
+) -> Vec<SongCandidate> {
+    let direct = fetch_lyric_candidates(keyword, None, duration_ms, timeout);
+    if !direct.is_empty() {
+        return direct;
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (hash, kw, song_dur) in search_songs_v3(keyword, timeout) {
+        for cand in fetch_lyric_candidates(&kw, Some(&hash), song_dur.or(duration_ms), timeout) {
+            if seen.insert(cand.id.clone()) {
+                out.push(cand);
+                if out.len() >= 10 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn fetch_by_id(

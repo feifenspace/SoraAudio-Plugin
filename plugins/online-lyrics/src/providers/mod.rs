@@ -59,6 +59,29 @@ pub fn fetch_candidate(
     result.map_err(|error| sanitize_error(&error))
 }
 
+fn extract_cjk_query(keyword: &str) -> Option<String> {
+    let cjk_words: Vec<&str> = keyword
+        .split_whitespace()
+        .filter(|w| {
+            w.chars().any(|c| {
+                matches!(
+                    c as u32,
+                    0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
+                )
+            })
+        })
+        .collect();
+    if cjk_words.is_empty() {
+        return None;
+    }
+    let joined = cjk_words.join(" ");
+    if joined == keyword.trim() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
 pub fn candidate_search(req: &CandidatesSearchRequest, timeout: u64) -> Vec<SongCandidate> {
     let results = search_candidates(&req.platform, &req.keyword, req.duration_ms, timeout);
     if !results.is_empty() {
@@ -66,7 +89,16 @@ pub fn candidate_search(req: &CandidatesSearchRequest, timeout: u64) -> Vec<Song
     }
     let simplified = crate::matcher::to_simplified(&req.keyword);
     if simplified != req.keyword {
-        return search_candidates(&req.platform, &simplified, req.duration_ms, timeout);
+        let simp_results = search_candidates(&req.platform, &simplified, req.duration_ms, timeout);
+        if !simp_results.is_empty() {
+            return simp_results;
+        }
+    }
+    if let Some(cjk_only) = extract_cjk_query(&simplified) {
+        let cjk_results = search_candidates(&req.platform, &cjk_only, req.duration_ms, timeout);
+        if !cjk_results.is_empty() {
+            return cjk_results;
+        }
     }
     results
 }
